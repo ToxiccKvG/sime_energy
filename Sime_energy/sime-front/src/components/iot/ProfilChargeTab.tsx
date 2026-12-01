@@ -24,7 +24,7 @@ import { fetchDisponibles, fetchProfilCharge, fetchSiteBilan, type ProfilChargeJ
 import type { PerimetreAnalyse } from './PerimetreBar';
 import { fetchDeviceRoles } from '@/lib/shelly-device-role-service';
 import {
-  fetchCapteursHoraire, fetchCoherence, fetchEtatsAppareils, fetchPicsMinute, fetchProfilHoraire, fetchRelevesBruts, fetchTemperatureJour, fetchVoiesMinute,
+  fetchCapteursHoraire, fetchCoherence, fetchEtatsAppareils, fetchPicSomme, fetchPicsMinute, fetchProfilHoraire, fetchRelevesBruts, fetchTemperatureJour, fetchVoiesMinute,
   type CoherenceCircuit, type EtatAppareil, type LigneCapteur, type LigneHoraire, type PerimetreRapport, type PicMinute, type VoieMinute,
 } from '@/lib/iot-rapport-service';
 import { construireCapteurs, lignesCapteursDepuisFichier } from '@/services/iotRapportCapteurs';
@@ -725,6 +725,7 @@ export function ProfilChargeTab({ perimetre, lignes, demandeRapport = 0 }: {
   const [donneesRapport, setDonneesRapport] = useState<{
     lignes: LigneHoraire[]; voies: VoieMinute[] | null; pics: PicMinute[] | null; compteur: string | null;
     picsParCompteur: { compteur: string; pics: PicMinute[] }[] | null;
+    picsSomme?: PicMinute[] | null;
     coherence: CoherenceCircuit[] | null; temperatures: Map<string, number> | null; manques: string[];
     capteurs: LigneCapteur[]; etats: EtatAppareil[] | null;
   } | null>(null);
@@ -764,11 +765,15 @@ export function ProfilChargeTab({ perimetre, lignes, demandeRapport = 0 }: {
     // Plusieurs sites : les pics de chaque compteur de référence, jusqu'à 6 compteurs
     const compteurs = !compteur && nettoyage.idsPrincipaux.size > 1 && nettoyage.idsPrincipaux.size <= 6 && nettoyage.sites.length > 1
       ? [...nettoyage.idsPrincipaux] : [];
+    // Un seul site sans compteur général (ex. Pikine : 4 départs, arrivée SENELEC non collectée) :
+    // les pics de la SOMME des compteurs de référence, minute par minute.
+    const compteursSomme = !compteur && nettoyage.idsPrincipaux.size > 1 && nettoyage.sites.length <= 1
+      ? [...nettoyage.idsPrincipaux] : [];
 
     // Avancement réel : chaque lecture terminée fait progresser la barre, qui ne recule jamais.
     // Le nombre de capteurs d'état n'est connu qu'en cours de route.
     let fait = 0;
-    let total = 5 + appareilsCharges.length + (compteur ? 1 : 0) + compteurs.length;
+    let total = 5 + appareilsCharges.length + (compteur ? 1 : 0) + compteurs.length + (compteursSomme.length ? 1 : 0);
     let maxPct = 0;
     const annoncer = () => {
       if (annule) return;
@@ -795,7 +800,8 @@ export function ProfilChargeTab({ perimetre, lignes, demandeRapport = 0 }: {
     Promise.allSettled([
       horaire,
       fetchVoiesMinute(perimetreRapport, appareilsCharges, { debut: TRANCHES_DEFAUT.talonDebut, fin: TRANCHES_DEFAUT.talonFin }, uneDePlus),
-      suivre(compteur ? fetchPicsMinute(perimetreRapport, compteur) : Promise.resolve(null)),
+      suivre(compteur ? fetchPicsMinute(perimetreRapport, compteur)
+        : compteursSomme.length ? fetchPicSomme(perimetreRapport, compteursSomme) : Promise.resolve(null)),
       suivre(fetchCoherence(perimetreRapport)),
       suivre(fetchTemperatureJour(perimetreRapport)),
       Promise.all(compteurs.map(id => suivre(fetchPicsMinute(perimetreRapport, id, 5).then(pics => ({ compteur: id, pics }))))),
@@ -820,7 +826,8 @@ export function ProfilChargeTab({ perimetre, lignes, demandeRapport = 0 }: {
       setDonneesRapport({
         lignes: h.status === 'fulfilled' ? h.value : [],
         voies: v.status === 'fulfilled' ? v.value.voies : null,
-        pics: p.status === 'fulfilled' ? p.value : null,
+        pics: compteur && p.status === 'fulfilled' ? p.value : null,
+        picsSomme: !compteur && p.status === 'fulfilled' ? p.value : null,
         compteur,
         coherence: c.status === 'fulfilled' ? c.value : null,
         temperatures: t.status === 'fulfilled' ? t.value : null,
@@ -860,6 +867,7 @@ export function ProfilChargeTab({ perimetre, lignes, demandeRapport = 0 }: {
       pics: donneesRapport.pics,
       compteurPics: donneesRapport.compteur,
       picsParCompteur: donneesRapport.picsParCompteur,
+      picsSomme: donneesRapport.picsSomme ?? null,
       coherence: donneesRapport.coherence,
       temperatures: donneesRapport.temperatures,
       aRetenir, aVerifier,

@@ -526,7 +526,7 @@ un message explicite. Bénéficie aussi à `AnalyseTab` et `CustomSensorMapper`.
 
 | Fichier | Rôle |
 |---|---|
-| `lib/iot-rapport-service.ts` | Lectures : `fn_profil_horaire`, `fn_voie_minute`, `fn_pics_minute`, `fn_coherence_circuits`, `fn_capteurs_horaire`, `fn_etats_appareil` |
+| `lib/iot-rapport-service.ts` | Lectures : `fn_profil_horaire`, `fn_voie_minute`, `fn_pics_minute`, `fn_pic_somme_minute`, `fn_coherence_circuits`, `fn_capteurs_horaire`, `fn_etats_appareil` |
 | `services/iotRapportAnalyses.ts` | Énergie : tranches, circuits, pics, tableau croisé, comparaison des sites |
 | `services/iotRapportCapteurs.ts` | Capteurs : grandeurs, états, santé, croisements |
 | `services/iotRapportExcel.ts`, `iotRapportPdf.ts` | Sorties, sans aucun calcul |
@@ -538,3 +538,18 @@ un message explicite. Bénéficie aussi à `AnalyseTab` et `CustomSensorMapper`.
 **Aucun seuil de confort ou d'alerte** : le rapport décrit les mesures. Les pistes « à vérifier » restent des pistes : température, humidité ou pression figée, pile basse (une pile à 0 % qui émet encore n'est pas signalée), porte toujours ouverte.
 
 **Non-régression.** Tout rapport énergie sur un seul site doit rester identique, cellule par cellule. Seule la page Lisez-moi gagne une section quand des capteurs sont chargés.
+
+## Rapport Courbe de charge : site sans compteur général, 5 onglets (1er décembre 2026)
+
+**Filtre par site.** `fn_voie_minute` et `fn_pics_minute` filtrent maintenant les relevés par site (`p_sites`). Avant, un compteur déplacé d'un site à l'autre (les 4 compteurs de la Mairie de Pikine viennent de Rufisque) ramenait dans le rapport du nouveau site ses pics et ses tensions de l'ancien. Migration `20261201_rapport_filtre_site_et_pic_site.sql`.
+
+**Site à plusieurs compteurs de référence.** Quand un seul site a plusieurs compteurs de référence (pas de compteur général Shelly, comme Pikine : 4 départs, arrivée SENELEC mesurée par un analyseur non collecté), le rapport donne :
+
+- le **pic du site** : `fn_pic_somme_minute` additionne les compteurs minute par minute, sur les seules minutes où tous ont mesuré. Ce n'est jamais la somme des pics de chaque compteur, qui n'arrivent pas en même temps ;
+- la **consommation de fond** : médiane, sur la plage de nuit, de la puissance horaire additionnée, sur les heures où chaque compteur a une mesure ;
+- l'onglet Pics : les minutes les plus fortes de la somme, avec la part de chaque compteur.
+
+Sur plusieurs sites, rien ne change : un pic par compteur, jamais additionnés.
+
+**Classeur Excel en 5 onglets** (`iotRapportExcel.ts`) : Lisez-moi (essentiel, sommaire à liens, synthèse, qualité), Graphiques, Analyses (tranches, journée type, carte de chaleur, statistiques, tableau croisé, capteurs), Circuits (synthèse des voies, bilan, pics, cohérence, comparaison des sites), Données (journalier, types de jour, mensuel, horaire, détail). Chaque ancienne feuille devient une section sous un bandeau bleu ; le sommaire du Lisez-moi renvoie à la ligne exacte de chacune. Le groupe de chaque partie est dans `GROUPE`. Les relevés bruts, quand ils sont demandés, restent dans 3 onglets à part (Brut, Nettoyé, Journal nettoyage). Le rapport « capteurs seuls » garde une feuille par partie (`partiesCapteurs` avec une cible par feuille).
+

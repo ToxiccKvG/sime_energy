@@ -88,8 +88,10 @@ export async function fetchVoiesMinute(
   const file = [...deviceIds];
   const ouvrier = async () => {
     for (let id = file.shift(); id; id = file.shift()) {
+      // p_sites : un compteur déplacé d'un site à l'autre ne ramène pas les relevés de l'ancien
       const { data, error } = await supabase.rpc('fn_voie_minute', {
         p_device_id: id, p_debut, p_fin, p_talon_debut: talon.debut, p_talon_fin: talon.fin,
+        p_sites: p.sites?.length ? p.sites : null,
       });
       if (error) echecs++;
       else voies.push(...((data ?? []) as VoieMinute[]));
@@ -105,6 +107,19 @@ export interface PicMinute { minute: string; power_w: number; circuits: Record<s
 export async function fetchPicsMinute(p: PerimetreRapport, compteur: string, nb = 15): Promise<PicMinute[]> {
   const { data, error } = await supabase.rpc('fn_pics_minute', {
     ...bornes(p), p_compteur: compteur, p_sites: p.sites, p_device_ids: p.deviceIds, p_nb: nb,
+  });
+  if (error) throw error;
+  return (data ?? []) as PicMinute[];
+}
+
+/**
+ * Site à plusieurs compteurs de référence (pas de compteur général Shelly) : les plus fortes
+ * minutes de leur SOMME, sur les seules minutes où tous ont mesuré. Le pic du site n'est pas la
+ * somme des pics de chaque compteur, qui n'arrivent pas en même temps.
+ */
+export async function fetchPicSomme(p: PerimetreRapport, compteurs: string[], nb = 15): Promise<PicMinute[]> {
+  const { data, error } = await supabase.rpc('fn_pic_somme_minute', {
+    ...bornes(p), p_device_ids: compteurs, p_sites: p.sites?.length ? p.sites : null, p_nb: nb,
   });
   if (error) throw error;
   return (data ?? []) as PicMinute[];

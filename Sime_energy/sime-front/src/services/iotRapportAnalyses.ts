@@ -50,6 +50,8 @@ interface EntreeAnalyses {
   compteurPics: string | null;
   /** Plusieurs sites : les pics de chaque compteur de référence. */
   picsParCompteur?: { compteur: string; pics: PicMinute[] }[] | null;
+  /** Un site, plusieurs compteurs de référence : les minutes les plus fortes de leur somme. */
+  picsSomme?: PicMinute[] | null;
   coherence: CoherenceCircuit[] | null;
   temperatures: Map<string, number> | null;
   aRetenir: string;
@@ -523,6 +525,18 @@ export function construireAnalyses(e: EntreeAnalyses): RapportAnalyses {
     };
   }
 
+  if (!pics && e.picsSomme && e.picsSomme.length > 0) {
+    const ids = [...new Set(e.picsSomme.flatMap(p => Object.keys(p.circuits)))].filter(id => appareils.has(id));
+    pics = {
+      note: `Les minutes les plus fortes du site : somme des ${ids.length} compteurs de référence, minute par minute (seulement les minutes où tous ont mesuré), et la part de chacun.`,
+      colonnes: [
+        { titre: 'Minute', format: 'dateheure' }, { titre: 'Somme (W)', format: 'nombre' },
+        ...ids.map(id => ({ titre: `${nomDe(id)} (W)`, format: 'nombre' as const })),
+      ],
+      lignes: e.picsSomme.map(p => [new Date(p.minute), p.power_w, ...ids.map(id => p.circuits[id] ?? null)]),
+    };
+  }
+
   if (e.picsParCompteur && e.picsParCompteur.length > 0) {
     pics = {
       note: 'Les minutes les plus fortes de chaque compteur de référence. Elles n’ont pas lieu au même moment : ne pas les additionner.',
@@ -719,8 +733,26 @@ export function construireAnalyses(e: EntreeAnalyses): RapportAnalyses {
   const reference = [...appareils.values()].filter(a => estPrincipal(a.id));
   const voiesRef = reference.map(a => voieDe.get(a.id)).filter((v): v is VoieMinute => !!v);
   const unSeul = reference.length === 1;
-  const pic = unSeul ? voiesRef[0] : null;
-  const talonW = unSeul ? voiesRef[0]?.talon_w ?? null : null;
+  // Un site sans compteur général : plusieurs compteurs de référence → pic et fond de leur somme.
+  const sommeSite = !unSeul && reference.length > 1 && new Set(reference.map(a => a.site)).size === 1;
+  const picSomme = sommeSite ? e.picsSomme?.[0] ?? null : null;
+  const pic = unSeul ? voiesRef[0] : picSomme ? { p_max: picSomme.power_w, heure_p_max: picSomme.minute } : null;
+  // Fond de la somme : médiane, sur la plage de nuit, de la puissance horaire additionnée,
+  // seulement les heures où chaque compteur de référence a une mesure (même méthode qu'un compteur seul).
+  const talonSomme = (() => {
+    if (!sommeSite) return null;
+    const ids = new Set(reference.map(a => a.id));
+    const parHeure = new Map<number, { w: number; n: number }>();
+    for (const l of e.lignes) {
+      if (!ids.has(l.deviceId) || l.wMoy == null || !dansPlage(heureUtc(l.ts), t.talonDebut, t.talonFin)) continue;
+      const k = l.ts.getTime();
+      const h = parHeure.get(k) ?? { w: 0, n: 0 };
+      h.w += l.wMoy; h.n += 1; parHeure.set(k, h);
+    }
+    return mediane([...parHeure.values()].filter(h => h.n === ids.size).map(h => h.w));
+  })();
+  const talonW = unSeul ? voiesRef[0]?.talon_w ?? null : talonSomme;
+  const precisionSomme = `somme des ${reference.length} compteurs de référence`;
   // Tension du site : seulement sur des compteurs à pinces. Sur une prise, relais et
   // appels de courant donnent des valeurs qui ne décrivent pas le réseau.
   const voiesTension = reference.filter(a => a.famille === 'ENERGIE_2PH' || a.famille === 'ENERGIE_3PH')
@@ -734,8 +766,8 @@ export function construireAnalyses(e: EntreeAnalyses): RapportAnalyses {
   };
   const essentiel: ChiffreCle[] = [
     { libelle: e.libellePrincipal, valeur: mesure ? totalKwh : null, unite: 'kWh', precision: mesure ? `Sur ${jours.length} jour${jours.length > 1 ? 's' : ''} avec mesures` : 'Non mesuré sur ce périmètre' },
-    { libelle: 'Pic de puissance', valeur: pic?.p_max ?? null, unite: 'W', precision: pic?.heure_p_max ? fmtInstant(pic.heure_p_max) : (unSeul ? 'Relevés à la minute indisponibles' : 'Non donné : plusieurs compteurs de référence') },
-    { libelle: `Consommation de fond (${t.talonDebut} h–${t.talonFin} h)`, valeur: talonW, unite: 'W', precision: talonW != null ? 'Médiane de la puissance la nuit, charges permanentes' : 'Non disponible' },
+    { libelle: 'Pic de puissance', valeur: pic?.p_max ?? null, unite: 'W', precision: pic?.heure_p_max ? fmtInstant(pic.heure_p_max) + (picSomme ? `, ${precisionSomme} à la minute` : '') : (unSeul || sommeSite ? 'Relevés à la minute indisponibles' : 'Non donné : plusieurs compteurs de référence') },
+    { libelle: `Consommation de fond (${t.talonDebut} h–${t.talonFin} h)`, valeur: talonW, unite: 'W', precision: talonW != null ? `Médiane de la puissance la nuit, charges permanentes${sommeSite ? ` (${precisionSomme})` : ''}` : (!unSeul && !sommeSite ? 'Non donné : plusieurs sites' : 'Non disponible') },
   ];
   if (tensionConnue) essentiel.push({ libelle: 'Tension minimale', valeur: vMin as number, unite: 'V', precision: `Maximale : ${nf(vMax as number)} V` });
   essentiel.push({

@@ -100,10 +100,57 @@ function section(ws: ExcelJS.Worksheet, ligne: number, intitule: string, t: Tabl
   return { ligneEntete: t.note ? debut + 1 : debut, fin };
 }
 
-/** Page d'entrée : l'essentiel, où va l'énergie, à retenir, à vérifier, quel onglet pour quoi. */
-function feuilleLisezMoi(wb: ExcelJS.Workbook, r: RapportCourbe, a: RapportAnalyses, onglets: [string, string][], cap?: RapportCapteurs | null) {
-  const ws = wb.addWorksheet('Lisez-moi');
-  largeurs(ws, [44, 16, 12, 72]);
+/** Une entrée du sommaire : un lien vers une section d'un onglet. */
+interface EntreeSommaire { libelle: string; feuille: string; ligne: number; role: string }
+
+/**
+ * Onglet empilé : plusieurs anciens onglets, chacun devient une section titrée.
+ * `seul` = la feuille ne contient qu'une section (rapport capteurs seuls) : on garde
+ * alors l'en-tête figé, le filtre et les largeurs propres au tableau.
+ */
+interface Pile { ws: ExcelJS.Worksheet; l: number; seul: boolean }
+/** Donne la pile où écrire une partie (nom = ancien nom d'onglet), et l'inscrit au sommaire. */
+type Cible = (nom: string) => Pile;
+
+function largeursSi(p: Pile, l: number[]) { if (p.seul) largeurs(p.ws, l); }
+
+/** Un tableau dans une pile : tableau seul → filtre + en-tête figé, comme une feuille dédiée. */
+function tableauPile(p: Pile, t: Tableau, l: number[]): number {
+  if (p.seul && p.l === 1) {
+    largeurs(p.ws, l);
+    p.l = ecrireTableau(p.ws, 1, t, true);
+    p.ws.views = [{ state: 'frozen', ySplit: t.note ? 2 : 1 }];
+    return t.note ? 2 : 1;
+  }
+  const ligneEntete = t.note ? p.l + 1 : p.l;
+  p.l = ecrireTableau(p.ws, p.l, t);
+  return ligneEntete;
+}
+
+function sectionPile(p: Pile, intitule: string, t: Tableau) {
+  const s = section(p.ws, p.l, intitule, t);
+  p.l = s.fin;
+  return s.ligneEntete;
+}
+
+/** Cible du rapport complet : chaque partie s'empile dans l'onglet de son groupe, sous un bandeau. */
+function cibleEmpilee(piles: Record<string, Pile>, groupe: (nom: string) => string, sommaire: EntreeSommaire[], roles: Record<string, string>): Cible {
+  return (nom: string) => {
+    const p = piles[groupe(nom)];
+    if (p.l > 1) p.l += 1;
+    const c = p.ws.getCell(p.l, 1);
+    c.value = nom.toUpperCase();
+    c.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: BLEU } };
+    p.ws.getRow(p.l).height = 22;
+    sommaire.push({ libelle: nom, feuille: p.ws.name, ligne: p.l, role: roles[nom] ?? '' });
+    p.l += 2;
+    return p;
+  };
+}
+
+/** Page d'entrée : l'essentiel, où va l'énergie, à retenir, à vérifier ; renvoie la ligne suivante. */
+function ecrireLisezMoi(ws: ExcelJS.Worksheet, r: RapportCourbe, a: RapportAnalyses, cap?: RapportCapteurs | null): number {
   titre(ws, 1, r.titre, 15);
   ws.getCell(2, 1).value = r.sousTitre;
   let l = 4;
@@ -183,15 +230,29 @@ function feuilleLisezMoi(wb: ExcelJS.Workbook, r: RapportCourbe, a: RapportAnaly
     for (const p of cap.aVerifierAuto) bloc(`• À vérifier : ${p}`);
     l++;
   }
-  titre(ws, l++, `${cap ? 6 : 5}. Quel onglet pour quoi ?`);
-  for (const [nom, role] of onglets) {
+  return l;
+}
+
+/** Sommaire : un lien par section, vers sa ligne exacte dans son onglet. */
+function ecrireSommaire(ws: ExcelJS.Worksheet, ligne: number, intitule: string, entrees: EntreeSommaire[]) {
+  let l = ligne;
+  titre(ws, l++, intitule);
+  let feuille = '';
+  for (const e of entrees) {
+    if (e.feuille !== feuille) {
+      feuille = e.feuille;
+      ws.getCell(l, 1).value = `Onglet « ${feuille} »`;
+      ws.getCell(l, 1).font = { bold: true };
+      l++;
+    }
     const c = ws.getCell(l, 1);
-    c.value = { text: nom, hyperlink: `#'${nom.replace(/'/g, "''")}'!A1` };
+    c.value = { text: `   ${e.libelle}`, hyperlink: `#'${e.feuille.replace(/'/g, "''")}'!A${e.ligne}` };
     c.font = { color: { argb: 'FF1D4ED8' }, underline: true };
     ws.mergeCells(l, 2, l, 4);
-    ws.getCell(l, 2).value = role;
+    ws.getCell(l, 2).value = e.role;
     l++;
   }
+  return l;
 }
 
 const lettreColonne = (i: number) => { let n = i + 1, l = ''; while (n > 0) { const m = (n - 1) % 26; l = String.fromCharCode(65 + m) + l; n = Math.floor((n - 1) / 26); } return l; };
@@ -200,18 +261,18 @@ type PlacerGraphique = (spec: Omit<GraphiqueExcel, 'deLigne' | 'aLigne'>, hauteu
 const COULEURS_CAPTEURS = ['#f97316', '#2563eb', '#16a34a', '#a855f7', '#0891b2', '#dc2626'];
 
 /** Une carte de chaleur par grandeur, empilées : heures en ordonnée (0 h en bas), dates en bas. */
-function feuilleCartesCapteurs(wb: ExcelJS.Workbook, vues: VueGrandeur[]) {
+function cartesCapteurs(cible: Cible, vues: VueGrandeur[]) {
   const avec = vues.filter(v => v.carte);
   if (avec.length === 0) return;
-  const ws = wb.addWorksheet('Cartes capteurs');
-  ws.getColumn(1).width = 8;
-  let l = 1;
+  const p = cible('Cartes capteurs');
+  const ws = p.ws;
+  if (p.seul) ws.getColumn(1).width = 8;
   avec.forEach((v, numero) => {
     const c = v.carte!;
-    titre(ws, l++, c.titre);
-    const debut = l;
+    titre(ws, p.l++, c.titre);
+    const debut = p.l;
     for (let h = 23; h >= 0; h--) {
-      const row = ws.getRow(l++);
+      const row = ws.getRow(p.l++);
       row.getCell(1).value = `${String(h).padStart(2, '0')} h`;
       row.getCell(1).font = { bold: true };
       c.matrice[h].forEach((val, i) => {
@@ -223,83 +284,82 @@ function feuilleCartesCapteurs(wb: ExcelJS.Workbook, vues: VueGrandeur[]) {
     const pas = Math.max(1, Math.ceil(c.jours.length / 31));
     c.jours.forEach((j, i) => {
       if (i % pas !== 0) return;
-      const cell = ws.getRow(l).getCell(i + 2);
+      const cell = ws.getRow(p.l).getCell(i + 2);
       cell.value = `${j.slice(8, 10)}/${j.slice(5, 7)}`;
       cell.font = { bold: true, size: 8 };
-      ws.getColumn(i + 2).width = 6.5;
+      if (p.seul) ws.getColumn(i + 2).width = 6.5;
     });
     ws.addConditionalFormatting({
       ref: `B${debut}:${lettreColonne(c.jours.length)}${debut + 23}`,
       rules: [{ type: 'colorScale', priority: numero + 1, cfvo: [{ type: 'min' }, { type: 'max' }], color: [{ argb: 'FFFFFFFF' }, { argb: `FF${COULEURS_CAPTEURS[numero % COULEURS_CAPTEURS.length].replace('#', '').toUpperCase()}` }] }],
     });
-    l += 2;
+    p.l += 2;
   });
 }
 
-/** Les feuilles capteurs, identiques dans un rapport mixte et dans un rapport capteurs seuls. */
-function feuillesCapteurs(wb: ExcelJS.Workbook, cap: RapportCapteurs, placer: PlacerGraphique) {
-  if (cap.grandeurs) feuilleTableau(wb, 'Capteurs', cap.grandeurs, [20, 7, 18, 30, 9, 9, 16, 9, 16, 9, 9, 12, 12]);
+/** Les parties capteurs, identiques dans un rapport mixte et dans un rapport capteurs seuls. */
+function partiesCapteurs(cap: RapportCapteurs, placer: PlacerGraphique, cible: Cible) {
+  if (cap.grandeurs) tableauPile(cible('Capteurs'), cap.grandeurs, [20, 7, 18, 30, 9, 9, 16, 9, 16, 9, 9, 12, 12]);
   if (cap.vues.length) {
-    const wj = wb.addWorksheet('Capteurs par jour');
-    const wp = wb.addWorksheet('Profil capteurs');
-    wj.getColumn(1).width = 10;
-    wp.getColumn(1).width = 10;
-    let lj = 1;
-    let lp = 1;
+    const pj = cible('Capteurs par jour');
+    if (pj.seul) pj.ws.getColumn(1).width = 10;
     for (const v of cap.vues) {
       const unite = v.def.unite || 'valeur';
       const nb = v.parJour.colonnes.length - 1;
-      for (let i = 0; i < nb; i++) { wj.getColumn(i + 2).width = 20; wp.getColumn(i + 2).width = 20; }
-      const s = section(wj, lj, v.def.libelle, v.parJour);
-      lj = s.fin;
+      if (pj.seul) for (let i = 0; i < nb; i++) pj.ws.getColumn(i + 2).width = 20;
+      const e = sectionPile(pj, v.def.libelle, v.parJour);
       if (v.parJour.lignes.length) {
         const series = v.parJour.colonnes.slice(1, 7).map((_, i) => ({ colonne: lettreColonne(i + 1), couleur: COULEURS_CAPTEURS[i] }));
         placer({
-          titre: `${v.def.libelle} par jour`, feuille: 'Capteurs par jour', ligneEntete: s.ligneEntete, nbLignes: v.parJour.lignes.length, colonneCategories: 'A',
+          titre: `${v.def.libelle} par jour`, feuille: pj.ws.name, ligneEntete: e, nbLignes: v.parJour.lignes.length, colonneCategories: 'A',
           barres: v.def.nature === 'cumul' ? series[0] : null, courbes: v.def.nature === 'cumul' ? series.slice(1) : series, uniteAxe: unite,
         }, 18);
       }
-      if (v.profil24) {
-        const sp = section(wp, lp, `${v.def.libelle} : journée type`, v.profil24);
-        lp = sp.fin;
+    }
+    const avecProfil = cap.vues.filter(v => v.profil24);
+    if (avecProfil.length) {
+      const pp = cible('Profil capteurs');
+      if (pp.seul) pp.ws.getColumn(1).width = 10;
+      for (const v of avecProfil) {
+        const unite = v.def.unite || 'valeur';
+        if (pp.seul) for (let i = 0; i < v.profil24!.colonnes.length - 1; i++) pp.ws.getColumn(i + 2).width = 20;
+        const e = sectionPile(pp, `${v.def.libelle} : journée type`, v.profil24!);
         placer({
-          titre: `${v.def.libelle} : journée type`, feuille: 'Profil capteurs', ligneEntete: sp.ligneEntete, nbLignes: 24, colonneCategories: 'A', barres: null, uniteAxe: unite,
-          courbes: v.profil24.colonnes.slice(1, 7).map((_, i) => ({ colonne: lettreColonne(i + 1), couleur: COULEURS_CAPTEURS[i] })),
+          titre: `${v.def.libelle} : journée type`, feuille: pp.ws.name, ligneEntete: e, nbLignes: 24, colonneCategories: 'A', barres: null, uniteAxe: unite,
+          courbes: v.profil24!.colonnes.slice(1, 7).map((_, i) => ({ colonne: lettreColonne(i + 1), couleur: COULEURS_CAPTEURS[i] })),
         }, 18);
       }
     }
-    feuilleCartesCapteurs(wb, cap.vues);
+    cartesCapteurs(cible, cap.vues);
   }
   if (cap.etats) {
-    const we = wb.addWorksheet('États');
-    largeurs(we, [18, 32, 24, 10, 20, 10, 12, 12]);
-    let le = section(we, 1, 'Ce que les capteurs ont fait', cap.etats).fin;
+    const pe = cible('États');
+    largeursSi(pe, [18, 32, 24, 10, 20, 10, 12, 12]);
+    sectionPile(pe, 'Ce que les capteurs ont fait', cap.etats);
     if (cap.etatsParHeure) {
       const nb = cap.etatsParHeure.colonnes.length - 1;
-      for (let i = 8; i < nb + 1; i++) we.getColumn(i + 1).width = 14;
-      const sh = section(we, le, 'Selon l’heure', cap.etatsParHeure);
-      le = sh.fin;
+      if (pe.seul) for (let i = 8; i < nb + 1; i++) pe.ws.getColumn(i + 1).width = 14;
+      const e = sectionPile(pe, 'Selon l’heure', cap.etatsParHeure);
       placer({
-        titre: 'Activité des capteurs d’état selon l’heure', feuille: 'États', ligneEntete: sh.ligneEntete, nbLignes: 24, colonneCategories: 'A', barres: null, uniteAxe: 'événements',
+        titre: 'Activité des capteurs d’état selon l’heure', feuille: pe.ws.name, ligneEntete: e, nbLignes: 24, colonneCategories: 'A', barres: null, uniteAxe: 'événements',
         courbes: cap.etatsParHeure.colonnes.slice(1, 7).map((_, i) => ({ colonne: lettreColonne(i + 1), couleur: COULEURS_CAPTEURS[i] })),
       }, 18);
     }
-    if (cap.etatsParJour) section(we, le, 'Selon le jour', cap.etatsParJour);
+    if (cap.etatsParJour) sectionPile(pe, 'Selon le jour', cap.etatsParJour);
   }
-  if (cap.croisements) feuilleTableau(wb, 'Croisements', cap.croisements, [20, 44, 12, 12]);
-  feuilleTableau(wb, 'Santé des capteurs', cap.sante, [18, 32, 24, 16, 10, 12, 16, 10, 10, 40]);
+  if (cap.croisements) tableauPile(cible('Croisements'), cap.croisements, [20, 44, 12, 12]);
+  tableauPile(cible('Santé des capteurs'), cap.sante, [18, 32, 24, 16, 10, 12, 16, 10, 10, 40]);
 }
 
 /** Carte de chaleur : heures en ordonnée (0 h en bas), dates en bas, une seule couleur en dégradé. */
-function feuilleCarte(wb: ExcelJS.Workbook, a: NonNullable<RapportAnalyses['carte']>, couleur: string) {
-  const ws = wb.addWorksheet('Carte de chaleur');
-  ws.getColumn(1).width = 8;
-  titre(ws, 1, 'kWh de chaque heure, jour par jour (série principale) ; case vide = non mesuré');
+function carteChaleur(p: Pile, a: NonNullable<RapportAnalyses['carte']>, couleur: string) {
+  const ws = p.ws;
+  titre(ws, p.l, 'kWh de chaque heure, jour par jour (série principale) ; case vide = non mesuré');
+  const haut = p.l + 2;
   const n = a.jours.length;
-  for (let i = 0; i < n; i++) ws.getColumn(i + 2).width = 6.5;
   a.matrice.forEach((_, inv) => {
     const h = 23 - inv;
-    const row = ws.getRow(3 + inv);
+    const row = ws.getRow(haut + inv);
     row.getCell(1).value = `${String(h).padStart(2, '0')} h`;
     row.getCell(1).font = { bold: true };
     a.matrice[h].forEach((v, i) => {
@@ -309,7 +369,7 @@ function feuilleCarte(wb: ExcelJS.Workbook, a: NonNullable<RapportAnalyses['cart
       c.numFmt = '0.00';
     });
   });
-  const ligneDates = 3 + 24;
+  const ligneDates = haut + 24;
   const pas = Math.max(1, Math.ceil(n / 31));
   a.jours.forEach((j, i) => {
     if (i % pas !== 0) return;
@@ -318,19 +378,19 @@ function feuilleCarte(wb: ExcelJS.Workbook, a: NonNullable<RapportAnalyses['cart
     c.font = { bold: true, size: 8 };
     c.alignment = { horizontal: 'center' };
   });
-  const fin = ws.getRow(26).getCell(n + 1).address;
   ws.addConditionalFormatting({
-    ref: `B3:${fin}`,
+    ref: `B${haut}:${lettreColonne(n)}${haut + 23}`,
     rules: [{ type: 'colorScale', priority: 1, cfvo: [{ type: 'min' }, { type: 'max' }], color: [{ argb: 'FFFFFFFF' }, { argb: `FF${couleur.replace('#', '').toUpperCase()}` }] }],
   });
-  ws.views = [{ state: 'frozen', xSplit: 1 }];
+  p.l = ligneDates + 2;
 }
+
 
 const ONGLETS_CAPTEURS = (cap: RapportCapteurs): [string, string][] => [
   ...(cap.grandeurs ? [['Capteurs', 'Minimum, maximum et moyenne de chaque grandeur, capteur par capteur'] as [string, string]] : []),
   ...(cap.vues.length ? [
     ['Capteurs par jour', 'Chaque grandeur, jour par jour'] as [string, string],
-    ['Profil capteurs', 'La journée type de chaque grandeur'] as [string, string],
+    ...(cap.vues.some(v => v.profil24) ? [['Profil capteurs', 'La journée type de chaque grandeur'] as [string, string]] : []),
     ...(cap.vues.some(v => v.carte) ? [['Cartes capteurs', 'Chaque heure de chaque jour, par grandeur'] as [string, string]] : []),
   ] : []),
   ...(cap.etats ? [['États', 'Ouvertures, détections, appuis et durées, selon l’heure et le jour'] as [string, string]] : []),
@@ -386,10 +446,12 @@ export async function exporterRapportCapteursExcel(cap: RapportCapteurs, entete:
   wg.getCell(1, 1).font = { italic: true, color: { argb: 'FF64748B' } };
   const graphiques: GraphiqueExcel[] = [];
   let ancrage = 2;
-  feuillesCapteurs(wb, cap, (spec, hauteur = 20) => {
+  // Rapport capteurs seuls : une feuille par partie, comme avant
+  const feuilles: Record<string, Pile> = {};
+  partiesCapteurs(cap, (spec, hauteur = 20) => {
     graphiques.push({ ...spec, deLigne: ancrage, aLigne: ancrage + hauteur });
     ancrage += hauteur + 2;
-  });
+  }, nom => (feuilles[nom] ??= { ws: wb.addWorksheet(nom), l: 1, seul: true }));
   const buffer = await wb.xlsx.writeBuffer() as ArrayBuffer;
   triggerDownload(await ajouterGraphiquesNatifs(buffer, 'Graphiques', graphiques) as unknown as ExcelJS.Buffer, nomFichier);
 }
@@ -402,255 +464,306 @@ const pause = () => new Promise<void>(r => {
   canal.port2.postMessage(0);
 });
 
+/** Les 5 onglets du rapport complet, et où va chaque ancienne partie. */
+const GROUPE: Record<string, string> = {
+  'Tranches horaires': 'Analyses', 'Profil horaire-type': 'Analyses', 'Carte de chaleur': 'Analyses',
+  'Statistiques': 'Analyses', 'Tableau croisé': 'Analyses',
+  'Capteurs': 'Analyses', 'Capteurs par jour': 'Analyses', 'Profil capteurs': 'Analyses', 'Cartes capteurs': 'Analyses',
+  'États': 'Analyses', 'Croisements': 'Analyses', 'Santé des capteurs': 'Analyses',
+  'Synthèse voies': 'Circuits', 'Bilan énergie': 'Circuits', 'Pics': 'Circuits', 'Cohérence': 'Circuits', 'Comparaison des sites': 'Circuits',
+  'Journalier': 'Données', 'Types de jour': 'Données', 'Mensuel': 'Données', 'Horaire': 'Données', 'Détail': 'Données',
+  'Synthèse': 'Lisez-moi', 'Qualité': 'Lisez-moi',
+};
+const ROLES: Record<string, string> = {
+  'Synthèse': 'Périmètre, chiffres clés et phrases calculées',
+  'Qualité': 'Signalements et jours exclus',
+  'Tranches horaires': 'Jour, nuit, soirée, par type de jour',
+  'Profil horaire-type': 'La journée type, par type de jour et par circuit',
+  'Carte de chaleur': 'Chaque heure de chaque jour',
+  'Statistiques': 'Heures classées, distribution, lien avec la température',
+  'Tableau croisé': 'Par mois, semaine, jour de semaine, type de jour, appareil, pièce, phases',
+  'Synthèse voies': 'Énergie, puissances, talon et tensions de chaque circuit',
+  'Bilan énergie': 'Où va l’énergie : circuits seuls, non mesuré, classement',
+  'Pics': 'Les minutes les plus fortes et chaque circuit à cet instant',
+  'Cohérence': 'Les compteurs concordent-ils entre eux ?',
+  'Comparaison des sites': 'L’énergie de chaque site, côte à côte',
+  'Journalier': 'Détail jour par jour, avec les heures couvertes',
+  'Types de jour': 'Moyennes par type de jour',
+  'Mensuel': 'Total par mois',
+  'Horaire': 'Détail heure par heure',
+  'Détail': 'Une ligne par appareil et par jour',
+};
+
+/**
+ * Rapport complet : 5 onglets (Lisez-moi, Graphiques, Analyses, Circuits, Données), chaque
+ * ancienne feuille devenue une section sous un bandeau, avec un sommaire à liens dans le
+ * Lisez-moi. Les relevés bruts, s'ils sont demandés, restent dans 3 onglets à part (trop longs).
+ */
 export async function exporterRapportExcel(r: RapportCourbe, nomFichier: string, a?: RapportAnalyses | null, releves?: RelevesRapport | null, cap?: RapportCapteurs | null, suivi?: SuiviExcel): Promise<void> {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'SIMEE — module IOT';
   wb.created = new Date();
 
-  // Onglets réellement présents : la page d'entrée ne renvoie jamais à une feuille absente
+  // Les onglets sont créés d'abord, dans l'ordre d'affichage ; ils se remplissent ensuite.
+  const wl = wb.addWorksheet('Lisez-moi');
+  largeurs(wl, [44, 16, 12, 72, 12, 14, 40, 60]);
+  const wg = wb.addWorksheet('Graphiques');
+  wg.getCell(1, 1).value = 'Graphiques liés aux autres onglets : clic droit sur un graphique pour en modifier les couleurs, le type ou les séries.';
+  wg.getCell(1, 1).font = { italic: true, color: { argb: 'FF64748B' } };
+  const piles: Record<string, Pile> = {};
   if (a) {
-    const onglets: [string, string][] = [
-      ['Synthèse', 'Périmètre, chiffres clés et phrases calculées'],
-      ['Graphiques', 'Tous les graphiques, liés aux feuilles et modifiables dans Excel'],
-      ['Tranches horaires', 'Jour, nuit, soirée, par type de jour'],
-      ['Profil horaire-type', 'La journée type, par type de jour et par circuit'],
-      ...(a.carte ? [['Carte de chaleur', 'Chaque heure de chaque jour'] as [string, string]] : []),
-      ['Synthèse voies', 'Énergie, puissances, talon et tensions de chaque circuit'],
-      ['Bilan énergie', 'Où va l’énergie : circuits seuls, non mesuré, classement'],
-      ['Tableau croisé', 'Par mois, semaine, jour de semaine, type de jour, appareil, pièce, phases'],
-      ['Statistiques', 'Heures classées, distribution, lien avec la température'],
-      ...(a.pics ? [['Pics', 'Les minutes les plus fortes et chaque circuit à cet instant'] as [string, string]] : []),
-      ...(a.coherence ? [['Cohérence', 'Les compteurs concordent-ils entre eux ?'] as [string, string]] : []),
-      ...(a.comparaisonSites ? [['Comparaison des sites', 'L’énergie de chaque site, côte à côte'] as [string, string]] : []),
-      ...(cap ? ONGLETS_CAPTEURS(cap) : []),
-      ['Horaire', 'Détail heure par heure'],
-      ['Journalier', 'Détail jour par jour, avec les heures couvertes'],
-      ['Types de jour', 'Moyennes par type de jour'],
-      ['Mensuel', 'Total par mois'],
-      ['Qualité', 'Signalements et jours exclus'],
-      ['Détail', 'Une ligne par appareil et par jour'],
-      ...(releves ? [['Brut', 'Les relevés tels que collectés'] as [string, string], ['Nettoyé', 'Sans lignes vides ni relectures'] as [string, string], ['Journal nettoyage', 'Ce qui a été retiré'] as [string, string]] : []),
-    ];
-    feuilleLisezMoi(wb, r, a, onglets, cap);
+    piles.Analyses = { ws: wb.addWorksheet('Analyses'), l: 1, seul: false };
+    largeurs(piles.Analyses.ws, [34, ...Array(31).fill(13)]);
+    piles.Circuits = { ws: wb.addWorksheet('Circuits'), l: 1, seul: false };
+    largeurs(piles.Circuits.ws, [36, 26, 18, 16, 14, 14, 14, 14, 18, 14, 14, 12, 12, 54]);
   }
+  piles['Données'] = { ws: wb.addWorksheet('Données'), l: 1, seul: false };
+  // Colonnes texte (remarques, causes) plus larges que les colonnes de nombres
+  const tablesDonnees = [r.journalier, r.typesJour, r.mensuel, r.detail, ...(a ? [a.horaire] : [])];
+  const largeursDonnees = [18, 16, 34, 34, ...Array(12).fill(16)];
+  for (const t of tablesDonnees) t.colonnes.forEach((c, i) => { if (c.format === 'texte' && i > 1) largeursDonnees[i] = Math.max(largeursDonnees[i] ?? 16, 40); });
+  largeurs(piles['Données'].ws, largeursDonnees);
 
-  // ── Synthèse ────────────────────────────────────────────────
-  const ws = wb.addWorksheet('Synthèse');
-  largeurs(ws, [38, 18, 10, 70]);
-  titre(ws, 1, r.titre, 14);
-  ws.getCell(2, 1).value = r.sousTitre;
-  let l = 4;
-  titre(ws, l++, 'Périmètre');
-  for (const [k, v] of r.perimetre) {
-    ws.getCell(l, 1).value = k;
-    ws.getCell(l, 1).font = { bold: true };
-    ws.mergeCells(l, 2, l, 4);
-    ws.getCell(l, 2).value = v;
-    ws.getCell(l, 2).alignment = { wrapText: true, vertical: 'top' };
-    l++;
-  }
-  l++;
-  titre(ws, l++, 'Chiffres clés');
-  entete(ws, l++, ['Indicateur', 'Valeur', 'Unité', 'Précision']);
-  for (const c of r.chiffres) {
-    const row = ws.getRow(l++);
-    row.getCell(1).value = c.libelle;
-    if (c.valeur == null) {
-      row.getCell(2).value = 'non mesuré';
-      row.getCell(2).font = { italic: true, color: { argb: 'FF92400E' } };
-    } else {
-      row.getCell(2).value = c.valeur;
-      row.getCell(2).numFmt = '#,##0.0';
-    }
-    row.getCell(3).value = c.unite;
-    row.getCell(4).value = c.precision;
-    row.getCell(4).alignment = { wrapText: true, vertical: 'top' };
-  }
-  l++;
-  titre(ws, l++, 'Synthèse calculée (phrases tirées des chiffres ci-dessus)');
-  for (const p of r.phrases) {
-    ws.mergeCells(l, 1, l, 4);
-    const c = ws.getCell(l, 1);
-    c.value = `• ${p}`;
-    c.alignment = { wrapText: true, vertical: 'top' };
-    ws.getRow(l).height = Math.max(18, Math.ceil(p.length / 110) * 16);
-    l++;
-  }
-  if (r.commentaire) {
-    l++;
-    titre(ws, l++, "Avis de l'analyste");
-    ws.mergeCells(l, 1, l, 4);
-    const c = ws.getCell(l, 1);
-    c.value = r.commentaire.texte;
-    c.alignment = { wrapText: true, vertical: 'top' };
-    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: GRIS } };
-    ws.getRow(l).height = Math.max(30, Math.ceil(r.commentaire.texte.length / 110) * 16 + 10);
-    l++;
-    ws.getCell(l, 1).value = `${r.commentaire.auteur} — ${r.commentaire.date.toLocaleString('fr-FR')}. Interprétation de l'analyste, distincte des chiffres mesurés.`;
-    ws.getCell(l, 1).font = { italic: true, color: { argb: 'FF64748B' } };
-  }
+  const sommaire: EntreeSommaire[] = [];
+  const cible = cibleEmpilee(piles, nom => GROUPE[nom] ?? 'Analyses', sommaire, ROLES);
 
-  // ── Graphiques : vrais graphiques Excel, liés aux feuilles (modifiables) ──
-  const lettre = (i: number) => { let n = i + 1, l = ''; while (n > 0) { const m = (n - 1) % 26; l = String.fromCharCode(65 + m) + l; n = Math.floor((n - 1) / 26); } return l; };
+  // ── Graphiques : vrais graphiques Excel, liés aux onglets (modifiables) ──
+  const lettre = lettreColonne;
   const colonneDe = (t: Tableau, titre: string) => { const i = t.colonnes.findIndex(c => c.titre === titre); return i < 0 ? null : lettre(i); };
   const g = r.graphiques;
   const graphiques: GraphiqueExcel[] = [];
-  const barreCol = g.journalier.barres ? colonneDe(r.journalier, g.journalier.barres.libelle) : null;
-  const courbesCol = g.journalier.courbes
-    .map(c => ({ colonne: colonneDe(r.journalier, c.libelle), couleur: c.couleur }))
-    .filter((c): c is { colonne: string; couleur: string } => c.colonne != null);
-  if (r.journalier.lignes.length && (barreCol || courbesCol.length)) {
-    graphiques.push({
-      titre: 'Énergie par jour', feuille: 'Journalier', ligneEntete: r.journalier.note ? 2 : 1, nbLignes: r.journalier.lignes.length,
-      colonneCategories: 'A', formatCategories: 'dd/mm',
-      barres: barreCol ? { colonne: barreCol, couleur: g.journalier.barres!.couleur } : null,
-      courbes: courbesCol,
-      pointsClairs: g.journalier.exclus.flatMap((x, i) => (x ? [i] : [])),
-      deLigne: 2, aLigne: 24,
-    });
-  }
-  if (r.typesJour.lignes.length) {
-    graphiques.push({
-      titre: 'Moyenne par type de jour (kWh/j, jours retenus)', feuille: 'Types de jour', ligneEntete: r.typesJour.note ? 2 : 1,
-      nbLignes: r.typesJour.lignes.length, colonneCategories: 'A',
-      barres: { colonne: 'B', couleur: g.couleurTypes }, courbes: [], etiquettes: true,
-      deLigne: 26, aLigne: 44,
-    });
-  }
-  // Feuilles d'analyse : écrites ici pour y lier les graphiques
   const principal = g.couleurTypes;
   const couleurs = [principal, '#d97706', '#16a34a', '#a855f7', '#0891b2', '#dc2626'];
   let ancrage = 46;
-  const placer = (spec: Omit<GraphiqueExcel, 'deLigne' | 'aLigne'>, hauteur = 20) => {
+  const placer: PlacerGraphique = (spec, hauteur = 20) => {
     graphiques.push({ ...spec, deLigne: ancrage, aLigne: ancrage + hauteur });
     ancrage += hauteur + 2;
   };
-  const wg = (graphiques.length || a) ? wb.addWorksheet('Graphiques') : null;
-  if (wg) {
-    wg.getCell(1, 1).value = 'Graphiques liés aux feuilles du classeur : clic droit sur un graphique pour en modifier les couleurs, le type ou les séries.';
-    wg.getCell(1, 1).font = { italic: true, color: { argb: 'FF64748B' } };
-  }
-  if (a) {
-    // Sans graphique journalier, on démarre en haut de la feuille
-    if (graphiques.length === 0) ancrage = 2;
 
-    const wt = wb.addWorksheet('Tranches horaires');
-    largeurs(wt, [28, 12, 14, 14, 14, 14, 14]);
-    const st = section(wt, 1, 'Jour, nuit, soirée', a.tranches);
-    section(wt, st.fin, 'Par type de jour', a.tranchesParType);
+  // ── Données : jour par jour, types de jour, mois (les deux premiers graphiques s'y lient) ──
+  {
+    const pj = cible('Journalier');
+    const eJ = tableauPile(pj, r.journalier, []);
+    const barreCol = g.journalier.barres ? colonneDe(r.journalier, g.journalier.barres.libelle) : null;
+    const courbesCol = g.journalier.courbes
+      .map(c => ({ colonne: colonneDe(r.journalier, c.libelle), couleur: c.couleur }))
+      .filter((c): c is { colonne: string; couleur: string } => c.colonne != null);
+    if (r.journalier.lignes.length && (barreCol || courbesCol.length)) {
+      graphiques.push({
+        titre: 'Énergie par jour', feuille: pj.ws.name, ligneEntete: eJ, nbLignes: r.journalier.lignes.length,
+        colonneCategories: 'A', formatCategories: 'dd/mm',
+        barres: barreCol ? { colonne: barreCol, couleur: g.journalier.barres!.couleur } : null,
+        courbes: courbesCol,
+        pointsClairs: g.journalier.exclus.flatMap((x, i) => (x ? [i] : [])),
+        deLigne: 2, aLigne: 24,
+      });
+    }
+    const pt = cible('Types de jour');
+    const eT = tableauPile(pt, r.typesJour, []);
+    if (r.typesJour.lignes.length) {
+      graphiques.push({
+        titre: 'Moyenne par type de jour (kWh/j, jours retenus)', feuille: pt.ws.name, ligneEntete: eT,
+        nbLignes: r.typesJour.lignes.length, colonneCategories: 'A',
+        barres: { colonne: 'B', couleur: g.couleurTypes }, courbes: [], etiquettes: true,
+        deLigne: 26, aLigne: 44,
+      });
+    }
+    tableauPile(cible('Mensuel'), r.mensuel, []);
+  }
+  // Sans graphique journalier, les suivants démarrent en haut de l'onglet Graphiques
+  if (graphiques.length === 0) ancrage = 2;
+
+  if (a) {
+    // ── Analyses ──
+    const pt = cible('Tranches horaires');
+    const eTr = sectionPile(pt, 'Jour, nuit, soirée', a.tranches);
+    sectionPile(pt, 'Par type de jour', a.tranchesParType);
     if (a.tranches.lignes.length) {
-      placer({ titre: 'Énergie de jour et de nuit', feuille: 'Tranches horaires', ligneEntete: st.ligneEntete, nbLignes: 2, colonneCategories: 'A', barres: null, courbes: [], camembert: 'B' }, 18);
+      placer({ titre: 'Énergie de jour et de nuit', feuille: pt.ws.name, ligneEntete: eTr, nbLignes: 2, colonneCategories: 'A', barres: null, courbes: [], camembert: 'B' }, 18);
     }
 
-    const wp = wb.addWorksheet('Profil horaire-type');
-    largeurs(wp, [10, 14, 14, 14, 14, 16]);
-    const sp = section(wp, 1, 'Journée type (kWh par heure)', a.profil24);
+    const pp = cible('Profil horaire-type');
+    const eP = sectionPile(pp, 'Journée type (kWh par heure)', a.profil24);
     if (a.profil24.lignes.length) {
       placer({
-        titre: 'Journée type (kWh par heure)', feuille: 'Profil horaire-type', ligneEntete: sp.ligneEntete, nbLignes: 24, colonneCategories: 'A', barres: null,
+        titre: 'Journée type (kWh par heure)', feuille: pp.ws.name, ligneEntete: eP, nbLignes: 24, colonneCategories: 'A', barres: null,
         courbes: ['B', 'C', 'D', 'E'].map((colonne, i) => ({ colonne, couleur: couleurs[i] })),
       });
     }
     if (a.profilCircuits) {
       const pc = a.profilCircuits;
-      for (let i = 1; i < pc.colonnes.length; i++) wp.getColumn(i + 1).width = Math.max(wp.getColumn(i + 1).width ?? 12, 16);
-      const sc = section(wp, sp.fin, 'Puissance moyenne par circuit (W)', pc);
+      const eC = sectionPile(pp, 'Puissance moyenne par circuit (W)', pc);
       placer({
-        titre: 'Journée type par circuit (W)', feuille: 'Profil horaire-type', ligneEntete: sc.ligneEntete, nbLignes: 24, colonneCategories: 'A', barres: null, uniteAxe: 'W',
+        titre: 'Journée type par circuit (W)', feuille: pp.ws.name, ligneEntete: eC, nbLignes: 24, colonneCategories: 'A', barres: null, uniteAxe: 'W',
         courbes: pc.colonnes.slice(1, 7).map((_, i) => ({ colonne: lettre(i + 1), couleur: couleurs[i % couleurs.length] })),
       });
     }
-    if (a.carte) feuilleCarte(wb, a.carte, principal);
+    if (a.carte) carteChaleur(cible('Carte de chaleur'), a.carte, principal);
 
-    feuilleTableau(wb, 'Synthèse voies', a.voies, [36, 26, 18, 16, 10, 12, 10, 10, 16, 10, 10, 9, 9]);
+    const pst = cible('Statistiques');
+    const eD = sectionPile(pst, 'Distribution des heures', a.distribution);
+    if (a.distribution.lignes.length) placer({ titre: 'Distribution des kWh par heure', feuille: pst.ws.name, ligneEntete: eD, nbLignes: a.distribution.lignes.length, colonneCategories: 'A', barres: { colonne: 'B', couleur: principal }, courbes: [], uniteAxe: 'heures' }, 18);
+    if (a.temperature) sectionPile(pst, 'Consommation et température', a.temperature);
+    const eM = sectionPile(pst, 'Heures classées (monotone de charge)', a.monotone);
+    if (a.monotone.lignes.length) placer({ titre: 'Heures classées de la plus chargée à la moins chargée', feuille: pst.ws.name, ligneEntete: eM, nbLignes: a.monotone.lignes.length, colonneCategories: 'A', barres: null, courbes: [{ colonne: 'C', couleur: principal }] }, 18);
 
-    const wb2 = wb.addWorksheet('Bilan énergie');
-    largeurs(wb2, [30, 36, 22, 12, 14, 48]);
-    const sb = section(wb2, 1, 'Bilan site par site', a.bilan);
-    const scl = section(wb2, sb.fin, 'Classement des usages', a.classement);
-    if (a.classement.lignes.length) {
-      placer({ titre: 'Répartition de la consommation', feuille: 'Bilan énergie', ligneEntete: scl.ligneEntete, nbLignes: a.classement.lignes.length, colonneCategories: 'A', barres: null, courbes: [], camembert: 'B' });
-      placer({ titre: 'Usages, du plus gros au plus petit', feuille: 'Bilan énergie', ligneEntete: scl.ligneEntete, nbLignes: a.classement.lignes.length, colonneCategories: 'A', barres: { colonne: 'B', couleur: principal }, courbes: [], etiquettes: true });
-    }
-
-    const wx = wb.addWorksheet('Tableau croisé');
-    largeurs(wx, [32, 18, 16, 12, 12, 14, 14]);
-    let lx = 1;
+    const px = cible('Tableau croisé');
     const vue = (intitule: string, t: Tableau, colonne: string, titreG: string) => {
-      const s = section(wx, lx, intitule, t);
-      lx = s.fin;
-      if (t.lignes.length) placer({ titre: titreG, feuille: 'Tableau croisé', ligneEntete: s.ligneEntete, nbLignes: t.lignes.length, colonneCategories: 'A', barres: { colonne, couleur: principal }, courbes: [], etiquettes: t.lignes.length <= 12 }, 18);
+      const e = sectionPile(px, intitule, t);
+      if (t.lignes.length) placer({ titre: titreG, feuille: px.ws.name, ligneEntete: e, nbLignes: t.lignes.length, colonneCategories: 'A', barres: { colonne, couleur: principal }, courbes: [], etiquettes: t.lignes.length <= 12 }, 18);
     };
     vue('Par mois', a.tcd.mois, 'B', 'kWh par mois');
     vue('Par semaine', a.tcd.semaine, 'B', 'kWh par semaine');
     vue('Par jour de la semaine', a.tcd.jourSemaine, 'E', 'kWh par jour, selon le jour de la semaine');
     vue('Par type de jour', a.tcd.typeJour, 'E', 'kWh par jour, selon le type de jour');
     {
-      const s = section(wx, lx, 'Par appareil', a.tcd.appareil);
-      lx = s.fin;
-      if (a.tcd.appareil.lignes.length) placer({ titre: 'kWh par appareil (compteurs de niveaux différents)', feuille: 'Tableau croisé', ligneEntete: s.ligneEntete, nbLignes: a.tcd.appareil.lignes.length, colonneCategories: 'A', barres: { colonne: 'D', couleur: principal }, courbes: [] });
+      const e = sectionPile(px, 'Par appareil', a.tcd.appareil);
+      if (a.tcd.appareil.lignes.length) placer({ titre: 'kWh par appareil (compteurs de niveaux différents)', feuille: px.ws.name, ligneEntete: e, nbLignes: a.tcd.appareil.lignes.length, colonneCategories: 'A', barres: { colonne: 'D', couleur: principal }, courbes: [] });
     }
     if (a.tcd.piece) vue('Par pièce', a.tcd.piece, 'B', 'kWh par pièce');
     if (a.tcd.phases) {
-      const s = section(wx, lx, 'Par phase', a.tcd.phases);
-      lx = s.fin;
-      placer({ titre: 'Répartition des phases A, B, C', feuille: 'Tableau croisé', ligneEntete: s.ligneEntete, nbLignes: a.tcd.phases.lignes.length, colonneCategories: 'A', barres: null, courbes: ['B', 'C', 'D'].map((colonne, i) => ({ colonne, couleur: ['#a855f7', '#f59e0b', '#ec4899'][i] })) }, 18);
+      const e = sectionPile(px, 'Par phase', a.tcd.phases);
+      placer({ titre: 'Répartition des phases A, B, C', feuille: px.ws.name, ligneEntete: e, nbLignes: a.tcd.phases.lignes.length, colonneCategories: 'A', barres: null, courbes: ['B', 'C', 'D'].map((colonne, i) => ({ colonne, couleur: ['#a855f7', '#f59e0b', '#ec4899'][i] })) }, 18);
     }
+    if (cap) partiesCapteurs(cap, placer, cible);
 
-    const ws2 = wb.addWorksheet('Statistiques');
-    largeurs(ws2, [24, 14, 14, 16]);
-    const sd = section(ws2, 1, 'Distribution des heures', a.distribution);
-    if (a.distribution.lignes.length) placer({ titre: 'Distribution des kWh par heure', feuille: 'Statistiques', ligneEntete: sd.ligneEntete, nbLignes: a.distribution.lignes.length, colonneCategories: 'A', barres: { colonne: 'B', couleur: principal }, courbes: [], uniteAxe: 'heures' }, 18);
-    let ls = sd.fin;
-    if (a.temperature) ls = section(ws2, ls, 'Consommation et température', a.temperature).fin;
-    const sm = section(ws2, ls, 'Heures classées (monotone de charge)', a.monotone);
-    if (a.monotone.lignes.length) placer({ titre: 'Heures classées de la plus chargée à la moins chargée', feuille: 'Statistiques', ligneEntete: sm.ligneEntete, nbLignes: a.monotone.lignes.length, colonneCategories: 'A', barres: null, courbes: [{ colonne: 'C', couleur: principal }] }, 18);
-
-    if (a.pics) feuilleTableau(wb, 'Pics', a.pics, [16, 14, ...a.pics.colonnes.slice(2).map(() => 14)]);
-    if (a.coherence) feuilleTableau(wb, 'Cohérence', a.coherence, [30, 40, 12, 14, 12, 14, 54]);
+    // ── Circuits ──
+    tableauPile(cible('Synthèse voies'), a.voies, []);
+    const pb = cible('Bilan énergie');
+    sectionPile(pb, 'Bilan site par site', a.bilan);
+    const eCl = sectionPile(pb, 'Classement des usages', a.classement);
+    if (a.classement.lignes.length) {
+      placer({ titre: 'Répartition de la consommation', feuille: pb.ws.name, ligneEntete: eCl, nbLignes: a.classement.lignes.length, colonneCategories: 'A', barres: null, courbes: [], camembert: 'B' });
+      placer({ titre: 'Usages, du plus gros au plus petit', feuille: pb.ws.name, ligneEntete: eCl, nbLignes: a.classement.lignes.length, colonneCategories: 'A', barres: { colonne: 'B', couleur: principal }, courbes: [], etiquettes: true });
+    }
+    if (a.pics) tableauPile(cible('Pics'), a.pics, []);
+    if (a.coherence) tableauPile(cible('Cohérence'), a.coherence, []);
     if (a.comparaisonSites) {
-      feuilleTableau(wb, 'Comparaison des sites', a.comparaisonSites, [24, 18, 12, 10, 8, 12, 10, 10, 10, 10, 10, 10]);
-      placer({ titre: 'kWh par site', feuille: 'Comparaison des sites', ligneEntete: 2, nbLignes: a.comparaisonSites.lignes.length, colonneCategories: 'A', barres: { colonne: 'C', couleur: principal }, courbes: [], etiquettes: true }, 18);
+      const pcs = cible('Comparaison des sites');
+      const e = tableauPile(pcs, a.comparaisonSites, []);
+      placer({ titre: 'kWh par site', feuille: pcs.ws.name, ligneEntete: e, nbLignes: a.comparaisonSites.lignes.length, colonneCategories: 'A', barres: { colonne: 'C', couleur: principal }, courbes: [], etiquettes: true }, 18);
     }
-    if (cap) feuillesCapteurs(wb, cap, placer);
 
-    feuilleTableau(wb, 'Horaire', a.horaire, [16, 14, 12, 12, ...a.horaire.colonnes.slice(4).map(() => 14)]);
+    // ── Données : l'horaire (long) après le mensuel ──
+    const ph = cible('Horaire');
+    const eH = tableauPile(ph, a.horaire, []);
     if (a.horaire.lignes.length) {
       placer({
-        titre: 'Courbe de charge heure par heure (W)', feuille: 'Horaire', ligneEntete: a.horaire.note ? 2 : 1, nbLignes: a.horaire.lignes.length,
+        titre: 'Courbe de charge heure par heure (W)', feuille: ph.ws.name, ligneEntete: eH, nbLignes: a.horaire.lignes.length,
         colonneCategories: 'A', formatCategories: 'dd/mm hh"h"', barres: null, uniteAxe: 'W',
         courbes: [{ colonne: 'C', couleur: principal }, { colonne: 'D', couleur: '#dc2626' }],
       });
     }
   }
+  tableauPile(cible('Détail'), r.detail, []);
 
-  // ── Feuilles de données ─────────────────────────────────────
-  feuilleTableau(wb, 'Journalier', r.journalier, [12, 11, 13, ...r.journalier.colonnes.slice(3).map(c => (c.format === 'texte' ? 45 : 16))]);
-  feuilleTableau(wb, 'Types de jour', r.typesJour, [18, 20, 18]);
-  feuilleTableau(wb, 'Mensuel', r.mensuel, [18, 22, 16, 16, 16]);
-
-  const wq = wb.addWorksheet('Qualité');
-  largeurs(wq, [22, 34, 14, 10, 10, 14, 40, 60]);
-  let q = 1;
-  titre(wq, q++, 'Signalements des règles qualité');
-  q = ecrireTableau(wq, q, r.qualite.signalements);
-  titre(wq, q++, 'Jours exclus des statistiques');
-  q = ecrireTableau(wq, q, r.qualite.joursExclus);
-  for (const [k, v] of r.qualite.listes) {
-    wq.getCell(q, 1).value = k;
-    wq.getCell(q, 1).font = { bold: true };
-    wq.mergeCells(q, 2, q, 8);
-    wq.getCell(q, 2).value = v;
-    wq.getCell(q, 2).alignment = { wrapText: true, vertical: 'top' };
-    q++;
+  // ── Lisez-moi : l'essentiel, le sommaire, puis la synthèse et la qualité ──
+  piles['Lisez-moi'] = { ws: wl, l: 1, seul: false };
+  let l = 1;
+  if (a) {
+    l = ecrireLisezMoi(wl, r, a, cap);
+  } else {
+    titre(wl, 1, r.titre, 15);
+    wl.getCell(2, 1).value = r.sousTitre;
+    l = 4;
   }
-  if (r.qualite.sites) {
-    q++;
-    titre(wq, q++, 'Bilan par site');
-    ecrireTableau(wq, q, r.qualite.sites);
-  }
+  // Le sommaire précède la synthèse et la qualité : on lui réserve sa place, il s'écrit à la fin
+  const avantLisezMoi = [...sommaire];
+  const feuillesAutres = new Set(avantLisezMoi.map(e => e.feuille)).size;
+  const ligneSommaire = l;
+  // titre + entrées (autres onglets, Synthèse, Qualité, Graphiques, relevés) + une ligne par onglet + marge
+  const nbReleves = releves ? 3 : 0;
+  const hauteurSommaire = 1 + (avantLisezMoi.length + 3 + nbReleves) + (feuillesAutres + 2 + nbReleves) + 1;
+  piles['Lisez-moi'].l = ligneSommaire + hauteurSommaire;
 
-  feuilleTableau(wb, 'Détail', r.detail, [12, 16, 34, 34, 16, 14, 12, 12, 12, 12, 12, 16]);
+  {
+    const p = cible('Synthèse');
+    const ws = p.ws;
+    titre(ws, p.l++, 'Périmètre');
+    for (const [k, v] of r.perimetre) {
+      ws.getCell(p.l, 1).value = k;
+      ws.getCell(p.l, 1).font = { bold: true };
+      ws.mergeCells(p.l, 2, p.l, 4);
+      ws.getCell(p.l, 2).value = v;
+      ws.getCell(p.l, 2).alignment = { wrapText: true, vertical: 'top' };
+      p.l++;
+    }
+    p.l++;
+    titre(ws, p.l++, 'Chiffres clés');
+    entete(ws, p.l++, ['Indicateur', 'Valeur', 'Unité', 'Précision']);
+    for (const c of r.chiffres) {
+      const row = ws.getRow(p.l++);
+      row.getCell(1).value = c.libelle;
+      if (c.valeur == null) {
+        row.getCell(2).value = 'non mesuré';
+        row.getCell(2).font = { italic: true, color: { argb: 'FF92400E' } };
+      } else {
+        row.getCell(2).value = c.valeur;
+        row.getCell(2).numFmt = '#,##0.0';
+      }
+      row.getCell(3).value = c.unite;
+      row.getCell(4).value = c.precision;
+      row.getCell(4).alignment = { wrapText: true, vertical: 'top' };
+    }
+    p.l++;
+    titre(ws, p.l++, 'Synthèse calculée (phrases tirées des chiffres ci-dessus)');
+    for (const ph of r.phrases) {
+      ws.mergeCells(p.l, 1, p.l, 4);
+      const c = ws.getCell(p.l, 1);
+      c.value = `• ${ph}`;
+      c.alignment = { wrapText: true, vertical: 'top' };
+      ws.getRow(p.l).height = Math.max(18, Math.ceil(ph.length / 110) * 16);
+      p.l++;
+    }
+    if (r.commentaire) {
+      p.l++;
+      titre(ws, p.l++, "Avis de l'analyste");
+      ws.mergeCells(p.l, 1, p.l, 4);
+      const c = ws.getCell(p.l, 1);
+      c.value = r.commentaire.texte;
+      c.alignment = { wrapText: true, vertical: 'top' };
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: GRIS } };
+      ws.getRow(p.l).height = Math.max(30, Math.ceil(r.commentaire.texte.length / 110) * 16 + 10);
+      p.l++;
+      ws.getCell(p.l, 1).value = `${r.commentaire.auteur} — ${r.commentaire.date.toLocaleString('fr-FR')}. Interprétation de l'analyste, distincte des chiffres mesurés.`;
+      ws.getCell(p.l, 1).font = { italic: true, color: { argb: 'FF64748B' } };
+      p.l++;
+    }
+  }
+  {
+    const p = cible('Qualité');
+    titre(p.ws, p.l++, 'Signalements des règles qualité');
+    p.l = ecrireTableau(p.ws, p.l, r.qualite.signalements);
+    titre(p.ws, p.l++, 'Jours exclus des statistiques');
+    p.l = ecrireTableau(p.ws, p.l, r.qualite.joursExclus);
+    for (const [k, v] of r.qualite.listes) {
+      p.ws.getCell(p.l, 1).value = k;
+      p.ws.getCell(p.l, 1).font = { bold: true };
+      p.ws.mergeCells(p.l, 2, p.l, 8);
+      p.ws.getCell(p.l, 2).value = v;
+      p.ws.getCell(p.l, 2).alignment = { wrapText: true, vertical: 'top' };
+      p.l++;
+    }
+    if (r.qualite.sites) {
+      p.l++;
+      titre(p.ws, p.l++, 'Bilan par site');
+      p.l = ecrireTableau(p.ws, p.l, r.qualite.sites);
+    }
+  }
+  // Sommaire, dans la place réservée : Lisez-moi d'abord, puis les autres onglets dans l'ordre
+  const ordre = ['Lisez-moi', 'Analyses', 'Circuits', 'Données'];
+  const entrees = [...sommaire].sort((x, y) => ordre.indexOf(x.feuille) - ordre.indexOf(y.feuille) || x.ligne - y.ligne);
+  entrees.splice(entrees.findIndex(e => e.feuille !== 'Lisez-moi'), 0,
+    { libelle: 'Tous les graphiques, liés aux autres onglets et modifiables dans Excel', feuille: 'Graphiques', ligne: 1, role: '' });
+  if (releves) {
+    entrees.push(
+      { libelle: 'Brut', feuille: 'Brut', ligne: 1, role: 'Les relevés tels que collectés' },
+      { libelle: 'Nettoyé', feuille: 'Nettoyé', ligne: 1, role: 'Sans lignes vides ni relectures' },
+      { libelle: 'Journal nettoyage', feuille: 'Journal nettoyage', ligne: 1, role: 'Ce qui a été retiré' },
+    );
+  }
+  const finSommaire = ecrireSommaire(wl, ligneSommaire, `${a ? (cap ? 6 : 5) : 1}. Où trouver quoi ?`, entrees);
+  if (finSommaire > ligneSommaire + hauteurSommaire) console.warn('[rapport Excel] sommaire plus long que la place réservée');
 
   if (releves) {
     const nbLignes = releves.brut.length + releves.nettoye.length;
