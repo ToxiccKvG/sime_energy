@@ -28,6 +28,7 @@
  */
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { type Email, html, texte } from "./gabarit.ts";
 
 const supabase = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -56,32 +57,14 @@ function json(body: unknown, status = 200) {
 const RESEND_API_KEY = Deno.env.get("RESEND_API_KEY") ?? "";
 const RESEND_FROM = Deno.env.get("RESEND_FROM") ?? "SIMEE <noreply@sime.cer2e.com>";
 
-function esc(t: string): string {
-  return t.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
-}
-
-// Mise en page commune : un paragraphe, un bouton, le lien en clair (si le bouton ne s'affiche pas)
-function gabarit(titre: string, texte: string, bouton: string, lien: string, rappel: string): string {
-  return `<!doctype html><html lang="fr"><body style="margin:0;padding:24px;background:#f4f5f7;font-family:Arial,Helvetica,sans-serif;color:#1f2937">
-<table role="presentation" width="100%" style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px">
-<tr><td>
-<p style="margin:0 0 4px;font-size:13px;color:#059669;font-weight:bold">SIMEE · CER2E</p>
-<h1 style="margin:0 0 16px;font-size:20px">${titre}</h1>
-<p style="margin:0 0 20px;font-size:15px;line-height:1.5">${texte}</p>
-<p style="margin:0 0 20px"><a href="${esc(lien)}" style="display:inline-block;background:#059669;color:#ffffff;text-decoration:none;padding:11px 20px;border-radius:6px;font-weight:bold">${bouton}</a></p>
-<p style="margin:0 0 6px;font-size:13px;color:#6b7280">${rappel}</p>
-<p style="margin:0;font-size:12px;color:#6b7280;word-break:break-all">Si le bouton ne fonctionne pas, copiez ce lien dans votre navigateur :<br>${esc(lien)}</p>
-</td></tr></table></body></html>`;
-}
-
 // Envoi via l'API Resend ; false si pas de clé ou en cas d'échec (le lien reste donné à l'admin)
-async function envoyerEmail(a: string, sujet: string, html: string): Promise<boolean> {
+async function envoyerEmail(a: string, sujet: string, e: Email): Promise<boolean> {
   if (!RESEND_API_KEY) return false;
   try {
     const r = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { Authorization: `Bearer ${RESEND_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ from: RESEND_FROM, to: [a], subject: sujet, html }),
+      body: JSON.stringify({ from: RESEND_FROM, to: [a], subject: sujet, html: html(e), text: texte(e) }),
     });
     if (!r.ok) console.error("Resend", r.status, await r.text());
     return r.ok;
@@ -156,17 +139,17 @@ Deno.serve(async (req: Request) => {
       return json({ error: `Lien non créé : ${errLien?.message ?? "réponse inattendue"}` }, 500);
     }
     const lienReinit = lienData.properties.action_link;
-    const envoye = await envoyerEmail(
-      email,
-      "SIMEE : choisir un nouveau mot de passe",
-      gabarit(
-        "Nouveau mot de passe",
-        "Un administrateur de votre organisation vous a créé un lien pour choisir un nouveau mot de passe sur SIMEE.",
-        "Choisir mon mot de passe",
-        lienReinit,
-        "Ce lien est valable une heure et ne sert qu'une fois.",
-      ),
-    );
+    const envoye = await envoyerEmail(email, "Choisissez un nouveau mot de passe SIMEE", {
+      apercu: "Un administrateur vous a créé un lien pour choisir un nouveau mot de passe. Valable une heure.",
+      titre: "Choisissez un nouveau mot de passe",
+      paragraphes: [
+        `Un administrateur de votre organisation SIMEE (${user.email}) vous a créé ce lien pour choisir un nouveau mot de passe.`,
+      ],
+      bouton: "Choisir un nouveau mot de passe",
+      lien: lienReinit,
+      rappel: "Ce lien est valable une heure et ne sert qu'une fois.",
+      mention: "Vous n'avez rien demandé ? Ignorez cet e-mail : votre mot de passe reste inchangé.",
+    });
     return json({ lien: lienReinit, email_envoye: envoye });
   }
 
@@ -192,20 +175,23 @@ Deno.serve(async (req: Request) => {
 
   // Nom de l'organisation, pour l'e-mail
   const { data: org } = await supabase.from("organizations").select("name").eq("id", organizationId).maybeSingle();
-  const nomOrg = esc(org?.name ?? "votre organisation");
-  const mailInvitation = (lien: string, compteExistant: boolean) => envoyerEmail(
-    email,
-    `Invitation à rejoindre ${org?.name ?? "une organisation"} sur SIMEE`,
-    gabarit(
-      `Rejoindre ${nomOrg}`,
+  const nomOrg = org?.name ?? "une organisation";
+  const mailInvitation = (lien: string, compteExistant: boolean) => envoyerEmail(email, `Rejoignez ${nomOrg} sur SIMEE`, {
+    apercu: `${user.email} vous invite sur SIMEE, la plateforme d'audit énergétique de CER2E.`,
+    titre: `Rejoignez ${nomOrg} sur SIMEE`,
+    paragraphes: [
+      `${user.email} vous invite à rejoindre ${nomOrg} sur SIMEE, la plateforme d'audit énergétique de CER2E.`,
       compteExistant
-        ? `Vous êtes invité(e) à rejoindre <b>${nomOrg}</b> sur SIMEE. Ouvrez le lien, connectez-vous avec votre compte habituel, puis acceptez l'invitation.`
-        : `Vous êtes invité(e) à rejoindre <b>${nomOrg}</b> sur SIMEE, la plateforme d'audit énergétique de CER2E. Ouvrez le lien pour choisir votre mot de passe.`,
-      "Rejoindre l'organisation",
-      lien,
-      compteExistant ? "L'invitation est valable 7 jours." : "Ce lien est à ouvrir dans les 24 heures ; passé ce délai, demandez-en un nouveau.",
-    ),
-  );
+        ? "Connectez-vous avec votre compte habituel, puis acceptez l'invitation."
+        : "Ouvrez le lien pour choisir votre mot de passe et accéder à l'organisation.",
+    ],
+    bouton: compteExistant ? "Voir l'invitation" : "Créer mon accès",
+    lien,
+    rappel: compteExistant
+      ? "L'invitation est valable 7 jours."
+      : "Ce lien est valable 24 heures. Passé ce délai, demandez une nouvelle invitation.",
+    mention: "Vous ne vous attendiez pas à cette invitation ? Ignorez cet e-mail : aucun accès n'est ouvert sans vous.",
+  });
 
   // Lien personnel
   const retour = `${origine}/invite?code=${code}`;

@@ -59,7 +59,9 @@ export default function Auth() {
 
           } else if (type === 'recovery') {
             // Reset mot de passe : passer les tokens via React Router state.
-            await supabase.auth.signOut();
+            // Surtout pas de signOut() ici : il révoque la session côté Supabase, et
+            // /reset-password ne pourrait plus utiliser ces jetons (« Lien expiré »).
+            // La session est fermée après le changement de mot de passe.
             navigate('/reset-password', {
               state: { accessToken, refreshToken },
             });
