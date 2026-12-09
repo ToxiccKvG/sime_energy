@@ -17,6 +17,8 @@ FROM caddy:2.11.9-builder-alpine AS caddy
 RUN xcaddy build v2.11.9 --replace golang.org/x/net=golang.org/x/net@v0.62.0
 
 FROM caddy:2.11.9-alpine
+# Correctifs de sécurité d'Alpine (busybox, openssl…) publiés après l'image de base
+RUN apk upgrade --no-cache
 COPY --from=caddy /usr/bin/caddy /usr/bin/caddy
 COPY Caddyfile /etc/caddy/Caddyfile
 COPY --from=build /app/dist /srv

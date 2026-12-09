@@ -67,6 +67,9 @@ jobs:
       # exceljs -> archiver / unzipper / rimraf, du code Node.js. Dans le navigateur, Vite utilise la version
       # précompilée d'exceljs : ce code n'est jamais exécuté. Toute NOUVELLE alerte high reste bloquante.
       # À retirer quand exceljs ne dépendra plus de ces versions (ou s'il est remplacé).
+      # Ajouts du 2026-12-09 : unzipper (GHSA-2756-j7rr-9464, Zip Slip) arrive aussi par exceljs, même
+      # raisonnement ; react-router 6 (GHSA-x8j4-g9rr-8j87, ReDoS côté navigateur, ne ralentit que l'onglet
+      # de l'utilisateur) n'est corrigé qu'en 7.18.3 : exception levée au passage à react-router 7.
       - name: Audit des dépendances
         working-directory: Sime_energy/sime-front
         run: >-
@@ -75,6 +78,7 @@ jobs:
           --ignore=GHSA-qhr7-859c-m2p7 --ignore=GHSA-rgw5-rvv9-x895
           --ignore=GHSA-5j98-mcp5-4vw2
           --ignore=GHSA-23c5-xmqv-rm74 --ignore=GHSA-3ppc-4f35-3m26 --ignore=GHSA-7r86-cg39-jmmj
+          --ignore=GHSA-2756-j7rr-9464 --ignore=GHSA-x8j4-g9rr-8j87
 
   secrets:
     name: Secrets (gitleaks, tout l'historique)
