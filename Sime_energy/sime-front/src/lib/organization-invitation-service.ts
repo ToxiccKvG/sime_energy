@@ -73,12 +73,23 @@ export async function revokeInvitation(invitationId: string): Promise<void> {
 // enregistre l'invitation et renvoie le lien personnel à transmettre :
 // lien de création de compte (choix du mot de passe) si la personne n'a pas
 // encore de compte, lien /invite?code=… sinon.
-interface InvitationCreee {
-  lien: string;
-  compte_existant: boolean;
-  code: string;
-  expires_at: string;
-  role: 'member' | 'admin';
+type InvitationCreee =
+  | { deja_membre?: false; lien: string; compte_existant: boolean; code: string; expires_at: string; role: 'member' | 'admin' }
+  | { deja_membre: true };
+
+async function appelerInviterMembre(body: Record<string, string>): Promise<Record<string, unknown>> {
+  const { data, error } = await supabase.functions.invoke('inviter-membre', {
+    body: { ...body, origin: window.location.origin },
+  });
+  if (error) {
+    // Réponse de la fonction (message d'erreur, ou 409 « déjà membre »), s'il y en a une
+    const ctx = (error as { context?: Response }).context;
+    const detail = ctx ? await ctx.json().catch(() => undefined) : undefined;
+    if (detail?.deja_membre) return detail;
+    throw new Error(detail?.error ?? error.message);
+  }
+  if (data?.error) throw new Error(data.error);
+  return data;
 }
 
 export async function inviterMembre(
@@ -86,17 +97,13 @@ export async function inviterMembre(
   email: string,
   role: 'member' | 'admin',
 ): Promise<InvitationCreee> {
-  const { data, error } = await supabase.functions.invoke('inviter-membre', {
-    body: { organization_id: organizationId, email, role, origin: window.location.origin },
-  });
-  if (error) {
-    // Message d'erreur renvoyé par la fonction, s'il y en a un
-    const ctx = (error as { context?: Response }).context;
-    const detail = ctx ? await ctx.json().then((b: { error?: string }) => b?.error).catch(() => undefined) : undefined;
-    throw new Error(detail ?? error.message);
-  }
-  if (data?.error) throw new Error(data.error);
-  return data as InvitationCreee;
+  return (await appelerInviterMembre({ organization_id: organizationId, email, role })) as InvitationCreee;
+}
+
+/** Lien de réinitialisation du mot de passe d'un membre, à lui transmettre (pas encore d'e-mail automatique). */
+export async function lienReinitialisation(organizationId: string, email: string): Promise<string> {
+  const data = await appelerInviterMembre({ organization_id: organizationId, email, action: 'reinitialiser' });
+  return data.lien as string;
 }
 
 /** Rôle de l'utilisateur connecté dans l'organisation (null s'il n'en est pas membre). */

@@ -165,7 +165,15 @@ export default function ResetPassword() {
           </div>
 
           <Button
-            onClick={() => navigate('/login')}
+            onClick={() => {
+              // Retour à l'invitation en cours, retenu par /invite avant « Mot de passe oublié »
+              let retour: string | null = null;
+              try {
+                retour = localStorage.getItem('retour_apres_reinitialisation');
+                localStorage.removeItem('retour_apres_reinitialisation');
+              } catch { /* sans gravité */ }
+              navigate(retour ? `/login?retour=${encodeURIComponent(retour)}` : '/login');
+            }}
             className="w-full h-11 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
           >
             Se connecter

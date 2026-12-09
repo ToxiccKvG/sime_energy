@@ -7,7 +7,9 @@
  * que l'admin copie et transmet lui-même (WhatsApp, mail…) :
  *  - personne sans compte : elle ouvre le lien, choisit son mot de passe
  *    et rejoint l'organisation ;
- *  - personne qui a déjà un compte : elle se connecte puis accepte.
+ *  - personne qui a déjà un compte : elle se connecte puis accepte ;
+ *  - personne déjà membre : l'admin peut lui créer un lien de
+ *    réinitialisation du mot de passe (oubli).
  * L'invitation vaut 7 jours ; un lien de création de compte doit être ouvert
  * dans les 24 h (sinon « Nouveau lien »). Pas d'e-mail automatique pour
  * l'instant (option retenue le 21/10).
@@ -20,9 +22,9 @@ import { Input } from '@/components/ui/input';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/context/AuthContext';
 import {
-  getMonRole, getOrganizationInvitations, inviterMembre, revokeInvitation, type OrganizationInvitation,
+  getMonRole, getOrganizationInvitations, inviterMembre, lienReinitialisation, revokeInvitation, type OrganizationInvitation,
 } from '@/lib/organization-invitation-service';
-import { Check, Copy, Loader2, RefreshCw, Send, Trash2, UserPlus } from 'lucide-react';
+import { Check, Copy, KeyRound, Loader2, RefreshCw, Send, Trash2, UserPlus } from 'lucide-react';
 
 interface Props {
   organizationId: string;
@@ -53,7 +55,8 @@ export function OrganizationInvitations({ organizationId, organizationName }: Pr
   const [creating, setCreating] = useState(false);
   const [invitations, setInvitations] = useState<OrganizationInvitation[]>([]);
   const [loading, setLoading] = useState(true);
-  const [dernier, setDernier] = useState<{ email: string; lien: string; compteExistant: boolean } | null>(null);
+  const [dernier, setDernier] = useState<{ email: string; lien: string; note: string } | null>(null);
+  const [dejaMembre, setDejaMembre] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const reload = useCallback(async () => {
@@ -94,13 +97,41 @@ export function OrganizationInvitations({ organizationId, organizationName }: Pr
       const inv = await inviterMembre(organizationId, trimmed, roleInvite);
       // « Nouveau lien » : l'ancienne invitation est annulée
       if (remplace) await revokeInvitation(remplace.id).catch(() => undefined);
-      setDernier({ email: trimmed, lien: inv.lien, compteExistant: inv.compte_existant });
       setEmail('');
+      if (inv.deja_membre === true) {
+        setDernier(null);
+        setDejaMembre(trimmed);
+        await reload();
+        return;
+      }
+      setDejaMembre(null);
+      setDernier({
+        email: trimmed,
+        lien: inv.lien,
+        note: inv.compte_existant
+          ? 'cette personne a déjà un compte : elle se connecte puis accepte.'
+          : 'à ouvrir dans les 24 h ; elle choisira son mot de passe.',
+      });
       await copier(inv.lien);
       toast({ title: 'Invitation créée, lien copié', description: `Transmettez-le à ${trimmed}.` });
       await reload();
     } catch (e) {
       toast({ title: 'Invitation impossible', description: e instanceof Error ? e.message : 'Erreur inconnue', variant: 'destructive' });
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const creerLienReinitialisation = async (adresse: string) => {
+    setCreating(true);
+    try {
+      const lien = await lienReinitialisation(organizationId, adresse);
+      setDejaMembre(null);
+      setDernier({ email: adresse, lien, note: 'à ouvrir dans l\'heure ; elle choisira un nouveau mot de passe.' });
+      await copier(lien);
+      toast({ title: 'Lien de réinitialisation copié', description: `Transmettez-le à ${adresse}.` });
+    } catch (e) {
+      toast({ title: 'Lien impossible', description: e instanceof Error ? e.message : 'Erreur inconnue', variant: 'destructive' });
     } finally {
       setCreating(false);
     }
@@ -134,6 +165,7 @@ export function OrganizationInvitations({ organizationId, organizationName }: Pr
           L'accès à la plateforme se fait sur invitation. Saisissez l'e-mail de la personne et son rôle, puis
           transmettez-lui le lien (WhatsApp, e-mail…). Sans compte, elle choisira son mot de passe en ouvrant le lien ;
           avec un compte, elle se connectera puis acceptera. Seul ce compte e-mail pourra utiliser l'invitation.
+          Un membre a oublié son mot de passe ? Saisissez son e-mail : vous pourrez lui créer un lien de réinitialisation.
         </p>
         <div className="flex flex-col md:flex-row gap-2">
           <Input
@@ -159,13 +191,25 @@ export function OrganizationInvitations({ organizationId, organizationName }: Pr
           </Button>
         </div>
 
+        {dejaMembre && (
+          <div className="space-y-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2">
+            <p className="text-xs text-slate-300">
+              {dejaMembre} est déjà membre de {organizationName}. Si cette personne a oublié son mot de passe,
+              créez-lui un lien pour en choisir un nouveau.
+            </p>
+            <Button variant="outline" size="sm" disabled={creating}
+              className="h-8 gap-1.5 border-white/20 text-slate-200 hover:bg-white/5 text-xs"
+              onClick={() => creerLienReinitialisation(dejaMembre)}>
+              {creating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
+              Créer un lien de réinitialisation
+            </Button>
+          </div>
+        )}
+
         {dernier && (
           <div className="space-y-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2">
             <p className="text-xs text-emerald-200">
-              Lien pour {dernier.email} —{' '}
-              {dernier.compteExistant
-                ? 'cette personne a déjà un compte : elle se connecte puis accepte.'
-                : 'à ouvrir dans les 24 h ; elle choisira son mot de passe.'}
+              Lien pour {dernier.email} — {dernier.note}
             </p>
             <div className="flex items-center gap-2">
               <code className="flex-1 truncate text-xs text-emerald-100" title={dernier.lien}>{dernier.lien}</code>

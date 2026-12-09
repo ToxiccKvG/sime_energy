@@ -11,7 +11,13 @@
  *       type « invite ») qui crée l'accès et ramène sur /invite?code=… où
  *       elle choisit son mot de passe puis rejoint l'organisation ;
  *     - personne qui a déjà un compte : lien /invite?code=…, elle se
- *       connecte avec son mot de passe habituel puis accepte.
+ *       connecte avec son mot de passe habituel puis accepte ;
+ *     - personne déjà membre : rien n'est créé, réponse 409 « deja_membre ».
+ *
+ * Avec action « reinitialiser » : lien de réinitialisation du mot de passe
+ * pour un membre qui l'a oublié (pas encore d'e-mail automatique). Permis
+ * seulement si l'appelant administre TOUTES les organisations de ce compte :
+ * un admin ne peut pas prendre la main sur le compte de quelqu'un d'ailleurs.
  * Aucun e-mail n'est envoyé : l'admin copie le lien et le transmet
  * (option retenue le 21/10 ; l'envoi automatique viendra avec un SMTP).
  * La clé service_role ne quitte jamais le serveur.
@@ -67,6 +73,7 @@ Deno.serve(async (req: Request) => {
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const role = body.role === "admin" ? "admin" : "member";
   const origine = typeof body.origin === "string" ? body.origin.replace(/\/$/, "") : "";
+  const reinitialiser = body.action === "reinitialiser";
 
   if (!organizationId) return json({ error: "Organisation manquante" }, 400);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: "Adresse e-mail invalide" }, 400);
@@ -80,6 +87,42 @@ Deno.serve(async (req: Request) => {
     .eq("user_id", user.id)
     .maybeSingle();
   if (membre?.role !== "admin") return json({ error: "Seul un admin de l'organisation peut inviter" }, 403);
+
+  const { data: cibleId } = await supabase.rpc("user_id_par_email", { p_email: email });
+  let orgsCible: { organization_id: string; role: string }[] = [];
+  if (cibleId) {
+    const { data } = await supabase.from("organization_users").select("organization_id, role").eq("user_id", cibleId);
+    orgsCible = data ?? [];
+  }
+
+  if (reinitialiser) {
+    const { data: orgsAdmin } = await supabase
+      .from("organization_users").select("organization_id").eq("user_id", user.id).eq("role", "admin");
+    const administrees = new Set((orgsAdmin ?? []).map((o) => o.organization_id));
+    const dansMonPerimetre = orgsCible.length > 0 && orgsCible.every((o) => administrees.has(o.organization_id));
+    if (!dansMonPerimetre) {
+      return json({
+        error: orgsCible.length === 0
+          ? "Aucun membre avec cette adresse"
+          : "Ce compte appartient aussi à une organisation que vous n'administrez pas",
+      }, 403);
+    }
+    const { data: lienData, error: errLien } = await supabase.auth.admin.generateLink({
+      type: "recovery",
+      email,
+      options: { redirectTo: `${origine}/auth` },
+    });
+    if (errLien || !lienData?.properties?.action_link) {
+      return json({ error: `Lien non créé : ${errLien?.message ?? "réponse inattendue"}` }, 500);
+    }
+    return json({ lien: lienData.properties.action_link });
+  }
+
+  // Déjà membre (et pas une promotion membre → admin) : pas de nouvelle invitation
+  const dejaLa = orgsCible.find((o) => o.organization_id === organizationId);
+  if (dejaLa && (dejaLa.role === "admin" || role === "member")) {
+    return json({ error: "Cette personne est déjà membre de l'organisation", deja_membre: true }, 409);
+  }
 
   // Invitation
   const code = codeInvitation();
@@ -100,7 +143,8 @@ Deno.serve(async (req: Request) => {
   const { data: lienData, error: errLien } = await supabase.auth.admin.generateLink({
     type: "invite",
     email,
-    options: { redirectTo: retour },
+    // Marque un compte sans mot de passe : /invite lui demandera d'en choisir un
+    options: { redirectTo: retour, data: { mot_de_passe_choisi: false } },
   });
 
   if (!errLien && lienData?.properties?.action_link) {
