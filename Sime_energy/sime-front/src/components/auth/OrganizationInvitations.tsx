@@ -3,16 +3,16 @@
  *
  * Décision du 21/10/2026 : plus d'inscription libre. Un admin saisit
  * l'e-mail et le rôle (membre ou admin) ; la fonction serveur
- * `inviter-membre` enregistre l'invitation et renvoie un lien personnel,
- * que l'admin copie et transmet lui-même (WhatsApp, mail…) :
+ * `inviter-membre` enregistre l'invitation, l'envoie par e-mail (Resend) et
+ * renvoie aussi le lien personnel, que l'admin peut transmettre lui-même
+ * (WhatsApp…) si l'e-mail n'arrive pas :
  *  - personne sans compte : elle ouvre le lien, choisit son mot de passe
  *    et rejoint l'organisation ;
  *  - personne qui a déjà un compte : elle se connecte puis accepte ;
  *  - personne déjà membre : l'admin peut lui créer un lien de
  *    réinitialisation du mot de passe (oubli).
  * L'invitation vaut 7 jours ; un lien de création de compte doit être ouvert
- * dans les 24 h (sinon « Nouveau lien »). Pas d'e-mail automatique pour
- * l'instant (option retenue le 21/10).
+ * dans les 24 h (sinon « Nouveau lien »).
  */
 
 import { useCallback, useEffect, useState } from 'react';
@@ -108,12 +108,17 @@ export function OrganizationInvitations({ organizationId, organizationName }: Pr
       setDernier({
         email: trimmed,
         lien: inv.lien,
-        note: inv.compte_existant
-          ? 'cette personne a déjà un compte : elle se connecte puis accepte.'
-          : 'à ouvrir dans les 24 h ; elle choisira son mot de passe.',
+        note: (inv.email_envoye ? 'e-mail envoyé ; lien en secours si rien n\'arrive : ' : '')
+          + (inv.compte_existant
+            ? 'cette personne a déjà un compte : elle se connecte puis accepte.'
+            : 'à ouvrir dans les 24 h ; elle choisira son mot de passe.'),
       });
-      await copier(inv.lien);
-      toast({ title: 'Invitation créée, lien copié', description: `Transmettez-le à ${trimmed}.` });
+      if (inv.email_envoye) {
+        toast({ title: 'Invitation envoyée par e-mail', description: `À ${trimmed}. Le lien reste affiché en secours.` });
+      } else {
+        await copier(inv.lien);
+        toast({ title: 'Invitation créée, lien copié', description: `Transmettez-le à ${trimmed}.` });
+      }
       await reload();
     } catch (e) {
       toast({ title: 'Invitation impossible', description: e instanceof Error ? e.message : 'Erreur inconnue', variant: 'destructive' });
@@ -125,11 +130,19 @@ export function OrganizationInvitations({ organizationId, organizationName }: Pr
   const creerLienReinitialisation = async (adresse: string) => {
     setCreating(true);
     try {
-      const lien = await lienReinitialisation(organizationId, adresse);
+      const { lien, email_envoye } = await lienReinitialisation(organizationId, adresse);
       setDejaMembre(null);
-      setDernier({ email: adresse, lien, note: 'à ouvrir dans l\'heure ; elle choisira un nouveau mot de passe.' });
-      await copier(lien);
-      toast({ title: 'Lien de réinitialisation copié', description: `Transmettez-le à ${adresse}.` });
+      setDernier({
+        email: adresse,
+        lien,
+        note: (email_envoye ? 'e-mail envoyé ; lien en secours : ' : '') + 'à ouvrir dans l\'heure ; elle choisira un nouveau mot de passe.',
+      });
+      if (email_envoye) {
+        toast({ title: 'Lien de réinitialisation envoyé par e-mail', description: `À ${adresse}.` });
+      } else {
+        await copier(lien);
+        toast({ title: 'Lien de réinitialisation copié', description: `Transmettez-le à ${adresse}.` });
+      }
     } catch (e) {
       toast({ title: 'Lien impossible', description: e instanceof Error ? e.message : 'Erreur inconnue', variant: 'destructive' });
     } finally {
@@ -162,8 +175,9 @@ export function OrganizationInvitations({ organizationId, organizationName }: Pr
       </CardHeader>
       <CardContent className="space-y-4">
         <p className="text-sm text-slate-400">
-          L'accès à la plateforme se fait sur invitation. Saisissez l'e-mail de la personne et son rôle, puis
-          transmettez-lui le lien (WhatsApp, e-mail…). Sans compte, elle choisira son mot de passe en ouvrant le lien ;
+          L'accès à la plateforme se fait sur invitation. Saisissez l'e-mail de la personne et son rôle : elle reçoit
+          l'invitation par e-mail, et le lien s'affiche aussi ici pour la lui transmettre autrement (WhatsApp…) si besoin.
+          Sans compte, elle choisira son mot de passe en ouvrant le lien ;
           avec un compte, elle se connectera puis acceptera. Seul ce compte e-mail pourra utiliser l'invitation.
           Un membre a oublié son mot de passe ? Saisissez son e-mail : vous pourrez lui créer un lien de réinitialisation.
         </p>

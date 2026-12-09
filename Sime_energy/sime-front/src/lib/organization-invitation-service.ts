@@ -74,7 +74,7 @@ export async function revokeInvitation(invitationId: string): Promise<void> {
 // lien de création de compte (choix du mot de passe) si la personne n'a pas
 // encore de compte, lien /invite?code=… sinon.
 type InvitationCreee =
-  | { deja_membre?: false; lien: string; compte_existant: boolean; code: string; expires_at: string; role: 'member' | 'admin' }
+  | { deja_membre?: false; lien: string; compte_existant: boolean; email_envoye?: boolean; code: string; expires_at: string; role: 'member' | 'admin' }
   | { deja_membre: true };
 
 async function appelerInviterMembre(body: Record<string, string>): Promise<Record<string, unknown>> {
@@ -100,10 +100,10 @@ export async function inviterMembre(
   return (await appelerInviterMembre({ organization_id: organizationId, email, role })) as InvitationCreee;
 }
 
-/** Lien de réinitialisation du mot de passe d'un membre, à lui transmettre (pas encore d'e-mail automatique). */
-export async function lienReinitialisation(organizationId: string, email: string): Promise<string> {
+/** Lien de réinitialisation du mot de passe d'un membre ; envoyé aussi par e-mail quand Resend est configuré. */
+export async function lienReinitialisation(organizationId: string, email: string): Promise<{ lien: string; email_envoye: boolean }> {
   const data = await appelerInviterMembre({ organization_id: organizationId, email, action: 'reinitialiser' });
-  return data.lien as string;
+  return { lien: data.lien as string, email_envoye: data.email_envoye === true };
 }
 
 /** Rôle de l'utilisateur connecté dans l'organisation (null s'il n'en est pas membre). */

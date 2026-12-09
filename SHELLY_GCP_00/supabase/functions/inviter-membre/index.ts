@@ -15,11 +15,14 @@
  *     - personne déjà membre : rien n'est créé, réponse 409 « deja_membre ».
  *
  * Avec action « reinitialiser » : lien de réinitialisation du mot de passe
- * pour un membre qui l'a oublié (pas encore d'e-mail automatique). Permis
- * seulement si l'appelant administre TOUTES les organisations de ce compte :
- * un admin ne peut pas prendre la main sur le compte de quelqu'un d'ailleurs.
- * Aucun e-mail n'est envoyé : l'admin copie le lien et le transmet
- * (option retenue le 21/10 ; l'envoi automatique viendra avec un SMTP).
+ * pour un membre qui l'a oublié. Permis seulement si l'appelant administre
+ * TOUTES les organisations de ce compte : un admin ne peut pas prendre la
+ * main sur le compte de quelqu'un d'ailleurs.
+ *
+ * E-mail (décembre 2026) : si le secret RESEND_API_KEY est défini, le lien
+ * part aussi par e-mail via Resend (expéditeur RESEND_FROM, par défaut
+ * noreply@sime.cer2e.com). La réponse dit si l'envoi a réussi
+ * (email_envoye) ; le lien reste renvoyé à l'admin, en secours.
  * La clé service_role ne quitte jamais le serveur.
  * Déployée AVEC vérification JWT (pas de --no-verify-jwt).
  */
@@ -31,11 +34,10 @@ const supabase = createClient(
   Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
 );
 
-// Adresses de la plateforme vers lesquelles un lien peut ramener : le site, le serveur
-// de test (à retirer après la bascule DNS), plus INVITE_ALLOWED_ORIGINS (postes de dev).
+// Adresses de la plateforme vers lesquelles un lien peut ramener : le site, plus
+// INVITE_ALLOWED_ORIGINS (postes de dev).
 const ORIGINES = [
   "https://sime.cer2e.com",
-  "https://52-48-16-170.sslip.io",
   ...(Deno.env.get("INVITE_ALLOWED_ORIGINS") ?? "http://localhost:8080").split(","),
 ].map((o) => o.trim().replace(/\/$/, "")).filter(Boolean);
 
@@ -49,6 +51,44 @@ const CORS = {
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
+}
+
+const RESEND_API_KEY = Deno.env.get("RESEND_API_KEY") ?? "";
+const RESEND_FROM = Deno.env.get("RESEND_FROM") ?? "SIMEE <noreply@sime.cer2e.com>";
+
+function esc(t: string): string {
+  return t.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+}
+
+// Mise en page commune : un paragraphe, un bouton, le lien en clair (si le bouton ne s'affiche pas)
+function gabarit(titre: string, texte: string, bouton: string, lien: string, rappel: string): string {
+  return `<!doctype html><html lang="fr"><body style="margin:0;padding:24px;background:#f4f5f7;font-family:Arial,Helvetica,sans-serif;color:#1f2937">
+<table role="presentation" width="100%" style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px">
+<tr><td>
+<p style="margin:0 0 4px;font-size:13px;color:#059669;font-weight:bold">SIMEE · CER2E</p>
+<h1 style="margin:0 0 16px;font-size:20px">${titre}</h1>
+<p style="margin:0 0 20px;font-size:15px;line-height:1.5">${texte}</p>
+<p style="margin:0 0 20px"><a href="${esc(lien)}" style="display:inline-block;background:#059669;color:#ffffff;text-decoration:none;padding:11px 20px;border-radius:6px;font-weight:bold">${bouton}</a></p>
+<p style="margin:0 0 6px;font-size:13px;color:#6b7280">${rappel}</p>
+<p style="margin:0;font-size:12px;color:#6b7280;word-break:break-all">Si le bouton ne fonctionne pas, copiez ce lien dans votre navigateur :<br>${esc(lien)}</p>
+</td></tr></table></body></html>`;
+}
+
+// Envoi via l'API Resend ; false si pas de clé ou en cas d'échec (le lien reste donné à l'admin)
+async function envoyerEmail(a: string, sujet: string, html: string): Promise<boolean> {
+  if (!RESEND_API_KEY) return false;
+  try {
+    const r = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${RESEND_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ from: RESEND_FROM, to: [a], subject: sujet, html }),
+    });
+    if (!r.ok) console.error("Resend", r.status, await r.text());
+    return r.ok;
+  } catch (e) {
+    console.error("Resend", e);
+    return false;
+  }
 }
 
 function codeInvitation(): string {
@@ -115,7 +155,19 @@ Deno.serve(async (req: Request) => {
     if (errLien || !lienData?.properties?.action_link) {
       return json({ error: `Lien non créé : ${errLien?.message ?? "réponse inattendue"}` }, 500);
     }
-    return json({ lien: lienData.properties.action_link });
+    const lienReinit = lienData.properties.action_link;
+    const envoye = await envoyerEmail(
+      email,
+      "SIMEE : choisir un nouveau mot de passe",
+      gabarit(
+        "Nouveau mot de passe",
+        "Un administrateur de votre organisation vous a créé un lien pour choisir un nouveau mot de passe sur SIMEE.",
+        "Choisir mon mot de passe",
+        lienReinit,
+        "Ce lien est valable une heure et ne sert qu'une fois.",
+      ),
+    );
+    return json({ lien: lienReinit, email_envoye: envoye });
   }
 
   // Déjà membre (et pas une promotion membre → admin) : pas de nouvelle invitation
@@ -138,6 +190,23 @@ Deno.serve(async (req: Request) => {
   });
   if (errInv) return json({ error: `Invitation non enregistrée : ${errInv.message}` }, 500);
 
+  // Nom de l'organisation, pour l'e-mail
+  const { data: org } = await supabase.from("organizations").select("name").eq("id", organizationId).maybeSingle();
+  const nomOrg = esc(org?.name ?? "votre organisation");
+  const mailInvitation = (lien: string, compteExistant: boolean) => envoyerEmail(
+    email,
+    `Invitation à rejoindre ${org?.name ?? "une organisation"} sur SIMEE`,
+    gabarit(
+      `Rejoindre ${nomOrg}`,
+      compteExistant
+        ? `Vous êtes invité(e) à rejoindre <b>${nomOrg}</b> sur SIMEE. Ouvrez le lien, connectez-vous avec votre compte habituel, puis acceptez l'invitation.`
+        : `Vous êtes invité(e) à rejoindre <b>${nomOrg}</b> sur SIMEE, la plateforme d'audit énergétique de CER2E. Ouvrez le lien pour choisir votre mot de passe.`,
+      "Rejoindre l'organisation",
+      lien,
+      compteExistant ? "L'invitation est valable 7 jours." : "Ce lien est à ouvrir dans les 24 heures ; passé ce délai, demandez-en un nouveau.",
+    ),
+  );
+
   // Lien personnel
   const retour = `${origine}/invite?code=${code}`;
   const { data: lienData, error: errLien } = await supabase.auth.admin.generateLink({
@@ -148,11 +217,14 @@ Deno.serve(async (req: Request) => {
   });
 
   if (!errLien && lienData?.properties?.action_link) {
-    return json({ lien: lienData.properties.action_link, compte_existant: false, code, expires_at: expiresAt, role });
+    const lien = lienData.properties.action_link;
+    const envoye = await mailInvitation(lien, false);
+    return json({ lien, compte_existant: false, email_envoye: envoye, code, expires_at: expiresAt, role });
   }
   // Compte déjà existant : il se connecte puis accepte sur /invite?code=…
   if (errLien && /already|registered|exists/i.test(errLien.message)) {
-    return json({ lien: retour, compte_existant: true, code, expires_at: expiresAt, role });
+    const envoye = await mailInvitation(retour, true);
+    return json({ lien: retour, compte_existant: true, email_envoye: envoye, code, expires_at: expiresAt, role });
   }
   await supabase.from("organization_invitations").update({ status: "revoked" }).eq("code", code);
   return json({ error: `Lien non créé : ${errLien?.message ?? "réponse inattendue"}` }, 500);
